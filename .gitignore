@@ -41,3 +41,15 @@ yarn-error.log*
 next-env.d.ts
 
 AGENTS.md
+# Nested dependencies
+**/node_modules/
+
+# Backend build output
+/server/dist/
+
+# Generated Prisma client and binaries
+/server/generated/
+
+# Nested build caches
+**/.next/
+**/dist/
