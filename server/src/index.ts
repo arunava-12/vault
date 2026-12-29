@@ -3,8 +3,11 @@ import { resolve } from "node:path";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
+import cookie from "@fastify/cookie";
 import { prisma } from "./plugins/prisma";
+import { getSessionUser } from "./lib/session";
 import { healthRoutes } from "./routes/health";
+import { authRoutes } from "./routes/auth";
 
 dotenv.config({ path: resolve(__dirname, "../../.env") });
 
@@ -15,13 +18,45 @@ const app = Fastify({
 async function start() {
   try {
     await app.register(helmet);
+    await app.register(cookie);
 
     await app.register(cors, {
       origin: process.env.FRONTEND_URL ?? "http://localhost:3000",
       credentials: true,
     });
 
+    // Attach an authenticated user to every request.
+    app.decorateRequest("user", null);
+
+    app.decorate("authenticate", async (request, reply) => {
+      const token = request.cookies.vault_session;
+
+      if (!token) {
+        return reply.code(401).send({
+          error: "Authentication required",
+        });
+      }
+
+      try {
+        const user = await getSessionUser(token);
+
+        if (!user) {
+          return reply.code(401).send({
+            error: "Invalid or expired session",
+          });
+        }
+
+        request.user = user;
+      } catch (error) {
+        request.log.error(error);
+        return reply.code(500).send({
+          error: "Unable to authenticate request",
+        });
+      }
+    });
+
     await app.register(healthRoutes);
+    await app.register(authRoutes);
 
     const port = Number(process.env.PORT ?? 4000);
     const host = process.env.HOST ?? "127.0.0.1";

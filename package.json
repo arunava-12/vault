@@ -9,6 +9,7 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@prisma/client": "^6.19.3",
     "big-integer": "^1.6.52",
     "buffer": "^6.0.3",
     "class-variance-authority": "^0.7.1",
@@ -38,6 +39,7 @@
     "eslint-config-next": "16.4.6",
     "fake-indexeddb": "^6.2.8",
     "playwright-core": "^1.65.1",
+    "prisma": "^6.19.3",
     "shadcn": "^4.23.1",
     "tailwindcss": "4.3.3",
     "typescript": "^5",

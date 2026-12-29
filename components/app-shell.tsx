@@ -1,4 +1,5 @@
 "use client";
+
 import { useEffect } from "react";
 import { Loader2 } from "lucide-react";
 import { Sidebar, MobileNav } from "@/components/sidebar/sidebar";
@@ -8,39 +9,75 @@ import { DialogHost } from "@/components/dialogs/dialog-host";
 import { UnlockScreen } from "@/components/dialogs/unlock-screen";
 import { Landing } from "@/components/landing/landing";
 import { SessionBanner } from "@/components/files/session-banner";
+import { AuthScreen } from "@/components/auth/auth-screen";
+import { useAuth } from "@/stores/auth-store";
 import { useSession } from "@/stores/session-store";
 import { useUi } from "@/stores/ui-store";
 import { hasActiveTransfers } from "@/stores/transfer-store";
 import { useAutoLock } from "./use-auto-lock";
+import { AccountActions } from "@/components/auth/account-actions";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
+  const authUser = useAuth((s) => s.user);
+  const authLoading = useAuth((s) => s.loading);
+  const initAuth = useAuth((s) => s.init);
+
   const vault = useSession((s) => s.vault);
   const init = useSession((s) => s.init);
   const loadPrefs = useUi((s) => s.loadPrefs);
+
   useAutoLock();
 
+  // Restore the backend authentication session.
   useEffect(() => {
+    void initAuth();
+  }, [initAuth]);
+
+  // Initialize the local vault after authentication.
+  useEffect(() => {
+    if (!authUser) return;
+
     void init();
     void loadPrefs();
-    // Ask the browser not to evict our IndexedDB under storage pressure.
+
     void navigator.storage?.persist?.();
-    // Closing the tab kills in-flight transfers (the browser holds the bytes), so warn first.
+
     const warn = (e: BeforeUnloadEvent) => {
       if (hasActiveTransfers()) e.preventDefault();
     };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [init, loadPrefs]);
 
-  if (vault === "loading")
+    window.addEventListener("beforeunload", warn);
+
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [authUser, init, loadPrefs]);
+
+  if (authLoading || (authUser && vault === "loading")) {
     return (
       <div className="flex h-full items-center justify-center text-muted-foreground">
         <Loader2 className="size-5 animate-spin" />
       </div>
     );
-  if (vault === "locked") return <UnlockScreen />;
-  if (vault === "none") return <Landing />; // not signed in yet: present the app, connecting opens the app
+  }
 
+  if (!authUser) return <AuthScreen />;
+
+  if (vault !== "unlocked") {
+    return (
+      <div key={authUser.id}>
+        <AccountActions />
+        {vault === "locked" ? <UnlockScreen /> : <Landing />}
+      </div>
+    );
+  }
+
+  return (
+    <AuthenticatedApp key={authUser.id}>
+      {children}
+    </AuthenticatedApp>
+  );
+}
+
+function AuthenticatedApp({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex h-full flex-col">
       <div className="flex min-h-0 flex-1">
@@ -50,6 +87,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {children}
         </main>
       </div>
+
       <StatusBar />
       <MobileNav />
       <TransferPanel />

@@ -1,9 +1,19 @@
 import Dexie, { type EntityTable } from "dexie";
-import type { AppSettings, FileEntry, FolderEntry, UploadResumeRecord, VaultRecord } from "@/types";
+import type {
+  AppSettings,
+  FileEntry,
+  FolderEntry,
+  UploadResumeRecord,
+  VaultRecord,
+} from "@/types";
 
 type KV<T> = { key: string; value: T };
-/** Non-extractable vault key kept across reloads; IndexedDB stores CryptoKey without exposing its bytes. */
-export type RememberedKey = { key: CryptoKey; expiresAt: number };
+
+/** Non-extractable vault key stored in IndexedDB. */
+export type RememberedKey = {
+  key: CryptoKey;
+  expiresAt: number;
+};
 
 export class DatDB extends Dexie {
   files!: EntityTable<FileEntry, "id">;
@@ -11,28 +21,52 @@ export class DatDB extends Dexie {
   settings!: EntityTable<KV<AppSettings>, "key">;
   vault!: EntityTable<KV<VaultRecord | RememberedKey>, "key">;
   uploads!: EntityTable<UploadResumeRecord, "key">;
-  /** Grid thumbnails by file id. `blob: null` = checked, file has none (don't ask Telegram again). */
   thumbs!: EntityTable<{ id: string; blob: Blob | null }, "id">;
 
-  constructor() {
-    super("vault");
+  constructor(databaseName: string) {
+    super(databaseName);
+
     this.version(1).stores({
-      files: "id, parentId", // null/boolean fields are not indexable; we filter in memory
+      files: "id, parentId",
       folders: "id, parentId",
       settings: "key",
       vault: "key",
       uploads: "key",
     });
-    this.version(2).stores({ thumbs: "id" });
+
+    this.version(2).stores({
+      thumbs: "id",
+    });
   }
 }
 
-export const db = new DatDB();
+// Unauthenticated users never access the legacy "vault" database.
+let activeUserId: string | null = null;
+
+export let db = new DatDB("vault-anonymous");
+
+/**
+ * Switch IndexedDB to the database belonging to the authenticated Vault user.
+ * Passing null switches to isolated unauthenticated storage.
+ */
+export async function switchUserDatabase(
+  userId: string | null,
+): Promise<void> {
+  if (activeUserId === userId) return;
+
+  const databaseName = userId
+    ? `vault-user-${userId}`
+    : "vault-anonymous";
+
+  db.close();
+  db = new DatDB(databaseName);
+  activeUserId = userId;
+}
 
 export const DEFAULT_SETTINGS: AppSettings = {
   defaultView: "grid",
   sort: { key: "name", dir: "asc" },
-  autoLockMinutes: 0, // auto-lock clears the remembered 7-day key, so it's opt-in
+  autoLockMinutes: 0,
 };
 
 export async function getSettings(): Promise<AppSettings> {
@@ -40,7 +74,13 @@ export async function getSettings(): Promise<AppSettings> {
   return { ...DEFAULT_SETTINGS, ...row?.value };
 }
 
-export async function saveSettings(patch: Partial<AppSettings>) {
+export async function saveSettings(
+  patch: Partial<AppSettings>,
+): Promise<void> {
   const cur = await getSettings();
-  await db.settings.put({ key: "app", value: { ...cur, ...patch } });
+
+  await db.settings.put({
+    key: "app",
+    value: { ...cur, ...patch },
+  });
 }

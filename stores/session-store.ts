@@ -1,8 +1,17 @@
 "use client";
+
 import { create } from "zustand";
 import { db, type RememberedKey } from "@/lib/storage/db";
 import { toast } from "sonner";
-import { changeVaultPassword, checkPasswordStrength, createVault, openVault, resealVault, unlockVault, VaultError } from "@/lib/vault/vault";
+import {
+  changeVaultPassword,
+  checkPasswordStrength,
+  createVault,
+  openVault,
+  resealVault,
+  unlockVault,
+  VaultError,
+} from "@/lib/vault/vault";
 import { importFileKey, setFileKey } from "@/lib/crypto/file-crypto";
 import { loadOrCreateFileKey, rewrapFileKey } from "@/lib/telegram/file-key";
 import * as tg from "@/lib/telegram/client";
@@ -11,13 +20,16 @@ import type { VaultRecord, VaultSecret } from "@/types";
 
 /**
  * Vault + Telegram connection lifecycle.
- * vault:  loading → none | locked ⇄ unlocked
- * tg:     disconnected → connecting → connected | expired | error
- * The decrypted secret lives only in memory. The derived AES key is also remembered in IndexedDB
- * (non-extractable, 7-day sliding expiry) so reloads stay unlocked; locking or forgetting clears it.
+ * vault: loading → none | locked ⇄ unlocked
+ * tg: disconnected → connecting → connected | expired | error
  */
 export type VaultState = "loading" | "none" | "locked" | "unlocked";
-export type TgState = "disconnected" | "connecting" | "connected" | "expired" | "error";
+export type TgState =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "expired"
+  | "error";
 
 interface SessionStore {
   vault: VaultState;
@@ -28,53 +40,110 @@ interface SessionStore {
   secret: VaultSecret | null;
 
   init(): Promise<void>;
+  resetForAccountSwitch(): Promise<void>;
   unlock(password: string): Promise<void>;
   lock(): Promise<void>;
   reconnect(): Promise<void>;
-  /** After a successful Telegram login: persist session (new vault if password given, else reseal existing). */
   saveLogin(password?: string): Promise<void>;
   changePassword(oldPw: string, newPw: string): Promise<void>;
-  /** Delete local encrypted credentials. `revoke` also logs this session out on Telegram. */
   forget(revoke: boolean): Promise<void>;
 }
 
 const VAULT_KEY = "telegram";
 const REMEMBER_KEY = "remember";
 const REMEMBER_MS = 7 * 24 * 60 * 60 * 1000;
-const readVault = async () => (await db.vault.get(VAULT_KEY))?.value as VaultRecord | undefined;
-const writeVault = (value: VaultRecord) => db.vault.put({ key: VAULT_KEY, value });
-const remember = (key: CryptoKey) => db.vault.put({ key: REMEMBER_KEY, value: { key, expiresAt: Date.now() + REMEMBER_MS } });
+
+const readVault = async () =>
+  (await db.vault.get(VAULT_KEY))?.value as VaultRecord | undefined;
+
+const writeVault = (value: VaultRecord) =>
+  db.vault.put({ key: VAULT_KEY, value });
+
+const remember = (key: CryptoKey) =>
+  db.vault.put({
+    key: REMEMBER_KEY,
+    value: { key, expiresAt: Date.now() + REMEMBER_MS },
+  });
+
 const forgetKey = () => db.vault.delete(REMEMBER_KEY);
-let initOnce: Promise<void> | undefined; // StrictMode runs effects twice; don't connect twice
+
+let initOnce: Promise<void> | undefined;
+
+// Every account/session transition invalidates earlier asynchronous work.
+let sessionGeneration = 0;
 
 export const useSession = create<SessionStore>((set, get) => {
-  async function connect(secret: VaultSecret) {
+  async function connect(
+    secret: VaultSecret,
+    generation: number = sessionGeneration,
+  ) {
+    if (generation !== sessionGeneration) return;
+
     set({ tg: "connecting", tgError: null });
+
     try {
-      const account = await tg.resumeSession(secret.session, { apiId: secret.apiId, apiHash: secret.apiHash });
+      const account = await tg.resumeSession(secret.session, {
+        apiId: secret.apiId,
+        apiHash: secret.apiHash,
+      });
+
+      if (generation !== sessionGeneration) return;
+
       set({ tg: "connected", account });
     } catch (e) {
+      if (generation !== sessionGeneration) return;
+
       const err = toTgError(e);
-      set({ tg: err.code === "SESSION_EXPIRED" ? "expired" : "error", tgError: err.message, account: null });
+
+      set({
+        tg: err.code === "SESSION_EXPIRED" ? "expired" : "error",
+        tgError: err.message,
+        account: null,
+      });
     }
   }
 
-  /** Put the account file key (from the decrypted vault) into memory for upload/download. */
   async function applyFileKey(secret: VaultSecret | null) {
-    setFileKey(secret?.fileKey ? await importFileKey(secret.fileKey) : null);
+    const fileKey = secret?.fileKey
+      ? await importFileKey(secret.fileKey)
+      : null;
+
+    setFileKey(fileKey);
   }
 
-  /** Vaults from before file encryption: fetch/create the key once we're online, then store it in the vault. */
-  async function ensureFileKey(password: string) {
+  async function ensureFileKey(
+    password: string,
+    generation: number = sessionGeneration,
+  ) {
     const { secret: s, key } = get();
+
     if (!s || s.fileKey || !key || get().tg !== "connected") return;
+
     try {
-      const secret = { ...s, fileKey: await loadOrCreateFileKey(password) };
+      const fileKey = await loadOrCreateFileKey(password);
+
+      if (generation !== sessionGeneration) return;
+
+      const secret = { ...s, fileKey };
       const rec = await readVault();
-      if (rec) await writeVault(await resealVault(key, rec, secret));
+
+      if (generation !== sessionGeneration) return;
+
+      if (rec) {
+        const updatedRecord = await resealVault(key, rec, secret);
+
+        if (generation !== sessionGeneration) return;
+
+        await writeVault(updatedRecord);
+      }
+
+      if (generation !== sessionGeneration) return;
+
       set({ secret });
       await applyFileKey(secret);
     } catch (e) {
+      if (generation !== sessionGeneration) return;
+
       toast.error(
         e instanceof VaultError && e.code === "WRONG_PASSWORD"
           ? "Your files are encrypted with the vault password from another device. Change this device's password to that one to upload and open files."
@@ -91,97 +160,279 @@ export const useSession = create<SessionStore>((set, get) => {
     key: null,
     secret: null,
 
+    async resetForAccountSwitch() {
+      // Invalidate all outstanding operations immediately.
+      sessionGeneration++;
+      initOnce = undefined;
+
+      setFileKey(null);
+
+      set({
+        vault: "loading",
+        tg: "disconnected",
+        tgError: null,
+        account: null,
+        key: null,
+        secret: null,
+      });
+
+      await tg.disconnect();
+    },
+
     init() {
+      const generation = sessionGeneration;
+
       return (initOnce ??= (async () => {
         const record = await readVault();
-        if (!record) return set({ vault: "none" });
-        const rem = (await db.vault.get(REMEMBER_KEY))?.value as RememberedKey | undefined;
+
+        if (generation !== sessionGeneration) return;
+
+        if (!record) {
+          set({ vault: "none" });
+          return;
+        }
+
+        const rem = (await db.vault.get(REMEMBER_KEY))
+          ?.value as RememberedKey | undefined;
+
+        if (generation !== sessionGeneration) return;
+
         if (rem && rem.expiresAt > Date.now()) {
           try {
             const secret = await openVault(rem.key, record);
-            if (!secret.fileKey) throw new Error("password needed once to set up file encryption");
-            await remember(rem.key); // sliding: 7 days from last use
+
+            if (generation !== sessionGeneration) return;
+
+            if (!secret.fileKey) {
+              throw new Error(
+                "password needed once to set up file encryption",
+              );
+            }
+
+            await remember(rem.key);
             await applyFileKey(secret);
-            set({ vault: "unlocked", key: rem.key, secret });
-            void connect(secret);
+
+            if (generation !== sessionGeneration) return;
+
+            set({
+              vault: "unlocked",
+              key: rem.key,
+              secret,
+            });
+
+            void connect(secret, generation);
             return;
           } catch {
-            // vault was re-keyed elsewhere or the key is stale — fall through to the password prompt
+            if (generation !== sessionGeneration) return;
+
+            // Fall through to password prompt if the remembered key is invalid.
           }
         }
+
+        if (generation !== sessionGeneration) return;
+
         if (rem) await forgetKey();
-        set({ vault: "locked" });
+
+        if (generation === sessionGeneration) {
+          set({ vault: "locked" });
+        }
       })());
     },
 
     async unlock(password) {
+      const generation = sessionGeneration;
       const record = await readVault();
-      if (!record) return set({ vault: "none" });
-      const { secret, key } = await unlockVault(password, record); // throws VaultError; record untouched
+
+      if (generation !== sessionGeneration) return;
+
+      if (!record) {
+        set({ vault: "none" });
+        return;
+      }
+
+      const { secret, key } = await unlockVault(password, record);
+
+      if (generation !== sessionGeneration) return;
+
       await remember(key);
       await applyFileKey(secret);
+
+      if (generation !== sessionGeneration) return;
+
       set({ vault: "unlocked", key, secret });
-      void connect(secret).then(() => ensureFileKey(password));
+
+      void connect(secret, generation).then(() =>
+        ensureFileKey(password, generation),
+      );
     },
 
     async lock() {
+      // Invalidate any pending connect or initialization.
+      sessionGeneration++;
+      initOnce = undefined;
+
       await forgetKey();
       setFileKey(null);
       await tg.disconnect();
-      set({ vault: (await readVault()) ? "locked" : "none", key: null, secret: null, tg: "disconnected", account: null, tgError: null });
+
+      const record = await readVault();
+
+      set({
+        vault: record ? "locked" : "none",
+        key: null,
+        secret: null,
+        tg: "disconnected",
+        account: null,
+        tgError: null,
+      });
     },
 
     async reconnect() {
       const s = get().secret;
-      if (s) await connect(s);
+      const generation = sessionGeneration;
+
+      if (s) await connect(s, generation);
     },
 
     async saveLogin(password) {
+      const generation = sessionGeneration;
       const creds = tg.getCreds();
-      if (!creds) throw new Error("No Telegram login in progress.");
-      let secret: VaultSecret = { session: tg.exportSession(), apiId: creds.apiId, apiHash: creds.apiHash, fileKey: get().secret?.fileKey };
+
+      if (!creds) {
+        throw new Error("No Telegram login in progress.");
+      }
+
+      let secret: VaultSecret = {
+        session: tg.exportSession(),
+        apiId: creds.apiId,
+        apiHash: creds.apiHash,
+        fileKey: get().secret?.fileKey,
+      };
+
       const existing = await readVault();
+
+      if (generation !== sessionGeneration) return;
+
       const { key } = get();
+
       if (existing && key && !password) {
-        await writeVault(await resealVault(key, existing, secret));
+        const updatedRecord = await resealVault(key, existing, secret);
+
+        if (generation !== sessionGeneration) return;
+
+        await writeVault(updatedRecord);
       } else {
-        if (!password) throw new Error("Create a vault password to protect your session.");
+        if (!password) {
+          throw new Error("Create a vault password to protect your session.");
+        }
+
         checkPasswordStrength(password);
+
         try {
-          // Returning user (new device / cleared browser): the key in Saved Messages must open with this password.
-          secret = { ...secret, fileKey: await loadOrCreateFileKey(password) };
+          const fileKey = await loadOrCreateFileKey(password);
+
+          if (generation !== sessionGeneration) return;
+
+          secret = { ...secret, fileKey };
         } catch (e) {
-          if (e instanceof VaultError && e.code === "WRONG_PASSWORD") throw new Error("This Telegram account already has encrypted vault files. Enter the vault password you used before.");
+          if (generation !== sessionGeneration) return;
+
+          if (e instanceof VaultError && e.code === "WRONG_PASSWORD") {
+            throw new Error(
+              "This Telegram account already has encrypted vault files. Enter the vault password you used before.",
+            );
+          }
+
           throw e;
         }
+
         const v = await createVault(password, secret);
+
+        if (generation !== sessionGeneration) return;
+
         await writeVault(v.record);
         await remember(v.key);
+
         set({ key: v.key });
       }
+
+      if (generation !== sessionGeneration) return;
+
       set({ secret });
+
       await applyFileKey(secret);
-      set({ vault: "unlocked", tg: "connected", tgError: null, account: tg.getAccount() });
+
+      if (generation !== sessionGeneration) return;
+
+      set({
+        vault: "unlocked",
+        tg: "connected",
+        tgError: null,
+        account: tg.getAccount(),
+      });
     },
 
     async changePassword(oldPw, newPw) {
+      const generation = sessionGeneration;
       const record = await readVault();
-      if (!record) throw new Error("No stored credentials.");
+
+      if (generation !== sessionGeneration) return;
+
+      if (!record) {
+        throw new Error("No stored credentials.");
+      }
+
       const fileKey = get().secret?.fileKey;
-      if (fileKey && get().tg !== "connected") throw new Error("Connect Telegram first: the encryption key in your Saved Messages has to be re-locked with the new password.");
-      const v = await changeVaultPassword(oldPw, newPw, record); // verifies the old password
-      if (fileKey) await rewrapFileKey(newPw, fileKey);
+
+      if (fileKey && get().tg !== "connected") {
+        throw new Error(
+          "Connect Telegram first: the encryption key in your Saved Messages has to be re-locked with the new password.",
+        );
+      }
+
+      const v = await changeVaultPassword(oldPw, newPw, record);
+
+      if (generation !== sessionGeneration) return;
+
+      if (fileKey) {
+        await rewrapFileKey(newPw, fileKey);
+
+        if (generation !== sessionGeneration) return;
+      }
+
       await writeVault(v.record);
       await remember(v.key);
+
+      if (generation !== sessionGeneration) return;
+
       set({ key: v.key });
     },
 
     async forget(revoke) {
-      if (revoke) await tg.logOut();
-      else await tg.disconnect();
+      const generation = sessionGeneration;
+
+      if (revoke) {
+        await tg.logOut();
+      } else {
+        await tg.disconnect();
+      }
+
+      if (generation !== sessionGeneration) return;
+
       await db.vault.bulkDelete([VAULT_KEY, REMEMBER_KEY]);
+
+      if (generation !== sessionGeneration) return;
+
       setFileKey(null);
-      set({ vault: "none", key: null, secret: null, tg: "disconnected", account: null, tgError: null });
+
+      set({
+        vault: "none",
+        key: null,
+        secret: null,
+        tg: "disconnected",
+        account: null,
+        tgError: null,
+      });
     },
   };
 });

@@ -1,4 +1,5 @@
 "use client";
+
 import { create } from "zustand";
 import { getSettings, saveSettings } from "@/lib/storage/db";
 import type { FileKind, ID, SortPref, ViewMode } from "@/types";
@@ -25,7 +26,10 @@ interface UiStore {
   anchor: ItemRef | null;
   previewId: ID | null;
   dialog: DialogState;
+
   loadPrefs(): Promise<void>;
+  resetForAccountSwitch(): void;
+
   setView(v: ViewMode): void;
   setSort(s: SortPref): void;
   setSearch(s: string): void;
@@ -37,34 +41,69 @@ interface UiStore {
   close(): void;
 }
 
+const DEFAULT_VIEW: ViewMode = "grid";
+const DEFAULT_SORT: SortPref = { key: "name", dir: "asc" };
+
 export const useUi = create<UiStore>((set) => ({
-  view: "grid",
-  sort: { key: "name", dir: "asc" },
+  view: DEFAULT_VIEW,
+  sort: DEFAULT_SORT,
   search: "",
   kind: "all",
   selection: [],
   anchor: null,
   previewId: null,
   dialog: { kind: "none" },
+
   async loadPrefs() {
-    const s = await getSettings();
-    set({ view: s.defaultView, sort: s.sort });
+    const settings = await getSettings();
+
+    set({
+      view: settings.defaultView,
+      sort: settings.sort,
+    });
   },
+
+  resetForAccountSwitch() {
+    set({
+      view: DEFAULT_VIEW,
+      sort: DEFAULT_SORT,
+      search: "",
+      kind: "all",
+      selection: [],
+      anchor: null,
+      previewId: null,
+      dialog: { kind: "none" },
+    });
+  },
+
   setView(view) {
     set({ view });
     void saveSettings({ defaultView: view });
   },
+
   setSort(sort) {
     set({ sort });
     void saveSettings({ sort });
   },
+
   setSearch: (search) => set({ search }),
+
   setKind: (kind) => set({ kind }),
-  select: (selection, anchor) => set((s) => ({ selection, anchor: anchor === undefined ? s.anchor : anchor })),
+
+  select: (selection, anchor) =>
+    set((state) => ({
+      selection,
+      anchor: anchor === undefined ? state.anchor : anchor,
+    })),
+
   clearSelection: () => set({ selection: [], anchor: null }),
+
   setPreview: (previewId) => set({ previewId }),
+
   open: (dialog) => set({ dialog }),
+
   close: () => set({ dialog: { kind: "none" } }),
 }));
 
-export const sameRef = (a: ItemRef, b: ItemRef) => a.type === b.type && a.id === b.id;
+export const sameRef = (a: ItemRef, b: ItemRef) =>
+  a.type === b.type && a.id === b.id;
