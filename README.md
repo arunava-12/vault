@@ -6,162 +6,176 @@
 
 **A personal cloud drive, powered by your Telegram account.**
 
-Organize your files, encrypt them before upload, and keep the encrypted data in Telegram Saved Messages.
+Organize your files, encrypt them before upload, and store encrypted data in Telegram Saved Messages.
 
-[Features](#features) · [Architecture](#architecture) · [Getting Started](#getting-started) · [Security](#security) · [Roadmap](#project-status)
+[Features](#features) · [Architecture](#architecture) · [Getting Started](#getting-started) · [Security](#security) · [Project Status](#project-status)
 
 </div>
-
-![Vault application screenshot](./public/screens/app.jpg)
 
 ---
 
 ## What is Vault?
 
-Vault is a self-hostable file manager that uses Telegram Saved Messages as its storage layer. It combines a familiar drive-style interface with client-side file encryption, folders, previews, favorites, and a local file index.
+Vault is a self-hostable cloud file manager that uses Telegram Saved Messages as its storage layer.
 
-Vault is currently under active development. The frontend file-transfer path and the newer account/API infrastructure are at different stages of migration. See [Project status](#project-status) before using it with important files.
+It combines a familiar drive-style interface with client-side encryption, resumable file transfers, folder organization, previews, favorites, and a local file index.
+
+Vault uses a hybrid architecture: the browser handles encryption and decryption, while an authenticated Fastify API manages Telegram connectivity and encrypted file transport.
 
 ## Features
 
 ### File management
 
-- **Telegram-backed storage** — upload encrypted files to your own Telegram Saved Messages.
+- **Telegram-backed storage** — store encrypted files in your own Telegram Saved Messages.
 - **Folders and organization** — create nested folders, rename and move items, and upload directory structures.
-- **File previews** — preview supported images, videos, audio, PDFs, and text files in the app.
-- **Favorites, recent files, and trash** — keep frequently used files close and restore items moved to trash.
-- **Search, sorting, and grid/list views** — navigate a growing file collection.
-- **Reference verification** — check whether indexed Telegram messages are still available.
+- **File previews** — preview supported images, videos, audio, PDFs, and text files.
+- **Favorites, recent files, and trash** — organize and manage your files.
+- **Search and sorting** — navigate your collection with grid and list views.
+- **Reference verification** — check whether indexed Telegram messages remain available.
 - **JSON index backup** — export and import the Vault file/folder index as `vault.json`.
 
 ### Encryption and transfers
 
-- **Client-side file encryption** — files are encrypted in the browser with AES-256-GCM before they are sent to Telegram.
-- **Encrypted chunks** — data is split into Telegram-compatible 512 KiB encrypted parts. Each chunk is authenticated and bound to its position in the file.
-- **Opaque Telegram objects** — uploads use a random `.bin` filename and a generic MIME type; the readable name and file metadata remain in the local index.
-- **Resumable large uploads** — completed upload-part information is stored locally. Re-select the same file after a reload to attempt to resume an interrupted large upload.
-- **Bounded concurrency and retries** — uploads use parallel part workers and retry retryable network/rate-limit failures.
-- **Account-dependent Telegram limits** — the uploader enforces Telegram's documented per-file part limits; the effective maximum depends on the connected account.
+- **Client-side encryption** — files are encrypted using AES-256-GCM before leaving the browser.
+- **Encrypted multipart transfers** — encrypted data is divided into 512 KiB chunks.
+- **Authenticated chunks** — chunk authentication is bound to its position and total count.
+- **Opaque Telegram objects** — uploaded objects use random `.bin` filenames and generic MIME types.
+- **Resumable uploads** — large-upload checkpoints are stored locally in IndexedDB.
+- **Parallel transfers** — bounded concurrent workers and retry handling improve transfer reliability.
+- **Cancellation support** — uploads can be cancelled and interrupted large uploads can be resumed.
+- **Backend Telegram transport** — the API handles Telegram file operations without receiving plaintext files or the Vault file-encryption key.
 
 ### Accounts and Telegram connection
 
-- **Vault accounts** — register and sign in with an email address and password.
-- **Server-managed sessions** — authenticated API sessions use an HTTP-only cookie and are stored as token hashes in PostgreSQL.
-- **Telegram login** — connect a Telegram account using a phone number, verification code, and Telegram two-step verification when enabled.
-- **Encrypted Telegram session persistence** — the API encrypts Telegram session strings before storing them in PostgreSQL.
-- **Password-protected file key** — the account's file-encryption key is wrapped with the Vault password and stored in Telegram Saved Messages.
+- Vault account registration and login.
+- Cookie-based API authentication using HTTP-only session cookies.
+- Telegram phone-number, verification-code, and two-step verification login.
+- Encrypted Telegram session persistence in PostgreSQL.
+- Telegram account status and disconnect management.
+- Password-protected file-encryption key stored in Telegram Saved Messages.
 
 ## Architecture
 
-Vault now has a frontend and a separate API service.
+Vault separates the user interface and cryptographic operations from Telegram transport.
 
 ### High-level system architecture
 
 ```mermaid
 flowchart TB
-    U([User]) -->|HTTPS| WEB
+    USER([User]) --> BROWSER
 
     subgraph CLIENT["Browser · Next.js application"]
-        WEB["Next.js / React UI"]
+        BROWSER["Next.js / React UI"]
         STATE["Zustand state"]
         CRYPTO["Web Crypto API<br/>AES-256-GCM"]
-        LOCAL[("IndexedDB · Dexie<br/>file index · folders · settings<br/>thumbnails · upload checkpoints")]
-        TGWEB["Browser Telegram client<br/>MTProto · current file transfers"]
-        WEB <--> STATE
-        WEB <--> LOCAL
-        WEB --> CRYPTO
-        CRYPTO --> TGWEB
+        LOCAL[("IndexedDB / Dexie<br/>File index · folders · settings<br/>Thumbnails · upload checkpoints")]
+
+        BROWSER <--> STATE
+        BROWSER <--> LOCAL
+        BROWSER --> CRYPTO
     end
 
-    WEB <-->|JSON API · HTTP-only session cookie| API
+    BROWSER <-->|Authenticated HTTPS<br/>JSON and binary ciphertext| API
 
-    subgraph SERVER["Vault API · Fastify / TypeScript"]
+    subgraph BACKEND["Vault API · Fastify / TypeScript"]
         API["Fastify API"]
         AUTH["Vault authentication<br/>Argon2id · session validation"]
-        TGAUTH["Telegram auth service<br/>OTP · 2FA · account status"]
-        KEYREC["File-key record service"]
-        SCRYPT["Telegram session crypto<br/>AES-256-GCM"]
+        TGAUTH["Telegram authentication<br/>OTP · 2FA · session restoration"]
+        FILES["Telegram file operations<br/>Upload · download · verify · delete"]
+        LOCK["Per-user operation locking"]
+        SESSION["Encrypted Telegram session management"]
+
         API --> AUTH
         API --> TGAUTH
-        API --> KEYREC
-        TGAUTH --> SCRYPT
+        API --> FILES
+        TGAUTH --> SESSION
+        FILES --> LOCK
     end
 
-    subgraph DATA["Persistent services"]
-        DB[("PostgreSQL<br/>Prisma · users · sessions<br/>Telegram account + encrypted session")]
-        TG[("Telegram MTProto<br/>Saved Messages<br/>encrypted file objects + key record")]
+    subgraph STORAGE["Persistent services"]
+        DB[("PostgreSQL<br/>Prisma ORM<br/>Users · sessions · Telegram accounts<br/>Upload state")]
+        TG[("Telegram MTProto<br/>Saved Messages<br/>Encrypted file objects<br/>Protected file-key record")]
     end
 
     AUTH <--> DB
-    SCRYPT <--> DB
+    SESSION <--> DB
+    LOCK <--> DB
     TGAUTH <--> TG
-    KEYREC <--> TG
-    TGWEB <-->|Encrypted file chunks<br/>upload / download| TG
+    FILES <-->|MTProto<br/>Encrypted file chunks| TG
 
     classDef client fill:#e8f1ff,stroke:#4b83c3,color:#142b45
     classDef server fill:#eaf8ef,stroke:#45996a,color:#173b27
     classDef data fill:#fff3df,stroke:#c58b36,color:#4b3210
-    class WEB,STATE,CRYPTO,LOCAL,TGWEB client
-    class API,AUTH,TGAUTH,KEYREC,SCRYPT server
+
+    class BROWSER,STATE,CRYPTO,LOCAL client
+    class API,AUTH,TGAUTH,FILES,LOCK,SESSION server
     class DB,TG data
 ```
 
-> **Current implementation boundary:** the Fastify API owns Vault authentication, Telegram login/session persistence, account management, and the encrypted file-key record. File upload/download still use the browser-side Telegram client. The diagram shows that existing split; the browser-to-Telegram transfer path is intended to move behind authenticated API routes.
+### Component responsibilities
 
-| Area | Current implementation |
-| --- | --- |
-| Web application | Next.js App Router, React, TypeScript |
-| Styling and UI | Tailwind CSS, Radix UI primitives, shadcn/ui components |
-| Client state | Zustand |
-| Local file index | Dexie / IndexedDB, isolated per authenticated Vault user |
-| File transfers | Browser-side Telegram client using MTProto |
-| File encryption | Web Crypto API, AES-256-GCM |
-| API | Fastify with TypeScript |
-| Database | PostgreSQL with Prisma ORM |
-| Vault password hashing | Argon2id |
-| API session tokens | Random tokens, SHA-256 hashes in the database, HTTP-only cookies |
-| Telegram integration | Teleproto / MTProto in the API for authentication and file-key records |
-| Tests | Vitest |
+| Component | Responsibility |
+|---|---|
+| Next.js / React | User interface and file management |
+| Zustand | Client application state |
+| Web Crypto API | Browser-side AES-256-GCM encryption and decryption |
+| IndexedDB / Dexie | Local file index, settings, thumbnails and upload checkpoints |
+| Fastify API | Authentication, Telegram integration and file-operation endpoints |
+| Teleproto | Backend Telegram MTProto communication |
+| PostgreSQL | User accounts, sessions, Telegram account data and upload state |
+| Telegram Saved Messages | Encrypted file storage and protected file-key record |
 
-### Data flow
+### Upload data flow
 
-1. A user creates a Vault account or signs in through the API.
-2. The user connects a Telegram account through the API's login flow.
-3. The API encrypts and persists the Telegram session in PostgreSQL.
-4. The browser uses the Vault password to protect the file-encryption key. The encrypted key record is stored in Saved Messages through the API.
-5. The current file-transfer implementation encrypts file data in the browser and uploads it to Telegram using the browser-side Telegram client.
-6. File/folder metadata and transfer-resume state are stored in the browser's per-user IndexedDB database.
+1. The user selects a file in the browser.
+2. The browser obtains the Vault file-encryption key.
+3. File data is encrypted locally using AES-256-GCM.
+4. Encrypted chunks are sent to authenticated API endpoints.
+5. The API restores the user's Telegram session and uploads ciphertext through MTProto.
+6. Upload state is persisted so interrupted large uploads can resume.
+7. The completed Telegram message reference is returned to the browser.
+8. File metadata and transfer information are maintained in the local IndexedDB index.
 
-**Important:** the API currently handles Vault authentication, Telegram authentication/session persistence, account status, disconnect, and the encrypted file-key record. The existing file upload/download implementation is still browser-side; server-side file-operation migration is not complete.
+### Download data flow
+
+1. The browser requests a file using its Telegram message reference.
+2. The authenticated API retrieves the encrypted file from Telegram.
+3. Encrypted data is streamed back to the browser.
+4. The browser decrypts and authenticates the chunks using the Vault file key.
+5. The original file is reconstructed locally.
+
+**Security boundary:** The API transports encrypted file data. It does not need the plaintext file contents or the browser's Vault file-encryption key.
 
 ### Storage model
 
 - **Telegram:** encrypted file contents and the password-protected file-key record.
-- **PostgreSQL:** Vault users, hashed API session tokens, Telegram account metadata, and encrypted Telegram session data. The schema also defines file/folder models, but the current browser file index is still stored in IndexedDB.
-- **Browser IndexedDB:** file and folder metadata, app settings, thumbnails, the local Vault record/remembered key, and upload-resume data.
+- **PostgreSQL:** Vault users, API sessions, Telegram account information, encrypted Telegram sessions and Telegram upload state.
+- **Browser IndexedDB:** file/folder index, app settings, thumbnails, local Vault information and upload-resume checkpoints.
 
-An imported JSON backup restores the file index and references; it does not recreate missing Telegram messages or contain the encrypted file contents.
+An imported JSON backup restores file metadata and references; it does not recreate missing Telegram messages or contain the encrypted file contents.
 
 ## Security
 
-Security is a core design goal, but the project is still evolving. Do not treat this README as an independent security audit.
+Security is a core design goal. This project is evolving and has not been presented as independently security-audited.
 
-- **File contents:** encrypted in the browser with AES-256-GCM before upload.
-- **Chunk integrity:** each encrypted chunk uses authenticated additional data tied to its chunk number and total count.
-- **Vault password derivation:** the browser Vault record uses PBKDF2-SHA-256 with a per-record salt. The current implementation uses 600,000 iterations by default.
-- **Telegram session at rest:** encrypted by the API using AES-256-GCM and a server-side 32-byte key from `TELEGRAM_SESSION_KEY`.
-- **Vault account passwords:** hashed with Argon2id; plaintext passwords are not stored.
-- **API sessions:** random bearer tokens are delivered in HTTP-only cookies; only SHA-256 token hashes are stored in the database.
-- **Rate limits:** Telegram login and sensitive Telegram endpoints have per-session/IP rate limits.
+- **File encryption:** AES-256-GCM performed in the browser.
+- **Chunk integrity:** authenticated additional data binds encrypted chunks to their position and total count.
+- **Password derivation:** PBKDF2-SHA-256 with a per-record salt and 600,000 iterations by default.
+- **Telegram session encryption:** AES-256-GCM using a server-side 32-byte key.
+- **Vault password hashing:** Argon2id.
+- **API sessions:** random session tokens delivered through HTTP-only cookies; SHA-256 token hashes stored in PostgreSQL.
+- **Sensitive endpoint protection:** rate limits on Telegram login and sensitive Telegram operations.
+- **Transfer isolation:** backend file transport operates on encrypted data.
 
 ### Important security and reliability notes
 
-- Your Vault password protects access to the file-encryption key. Losing it can make your encrypted files unrecoverable.
-- Keep a secure backup of your Vault password. Do not share your Telegram login code, Telegram 2FA password, API secrets, or server encryption key.
-- The API's `TELEGRAM_SESSION_KEY` is essential. Back it up securely and keep it stable; losing or changing it without a migration can make stored Telegram sessions undecryptable.
-- Telegram is an external storage provider. Account restrictions, message deletion, service limits, or Telegram changes can affect availability.
-- Browser storage can be cleared by the user or browser. Keep regular JSON index backups, and remember that an index backup is not a file-content backup.
-- The current architecture is hybrid: Telegram session secrets are stored encrypted on the API, while file transfer currently happens from the browser. Avoid describing the project as a backend-free or fully serverless application.
+- Losing your Vault password can make encrypted files unrecoverable.
+- Keep a secure backup of your Vault password.
+- Never share Telegram login codes, Telegram 2FA passwords, API secrets or server encryption keys.
+- `TELEGRAM_SESSION_KEY` must remain secret and stable. Losing or changing it without a migration can make stored Telegram sessions undecryptable.
+- Telegram is an external storage provider. Account restrictions, message deletion and service limits can affect availability.
+- Browser storage can be cleared. Keep regular JSON index backups.
+- A JSON index backup is not a backup of file contents.
 
 ## Getting Started
 
@@ -185,23 +199,17 @@ cd vault
 Create a root `.env` file:
 
 ```env
-# PostgreSQL connection
 DATABASE_URL="postgresql://vault_user:your_password@localhost:5432/vault?schema=public"
 
-# API server
 PORT=4000
 HOST=127.0.0.1
 FRONTEND_URL="http://localhost:3000"
 
-# Telegram API credentials from https://my.telegram.org
 TELEGRAM_API_ID=your_telegram_api_id
 TELEGRAM_API_HASH=your_telegram_api_hash
 
-# Base64-encoded 32-byte key used to encrypt Telegram sessions at rest.
-# Generate one with: openssl rand -base64 32
 TELEGRAM_SESSION_KEY=your_base64_encoded_32_byte_key
 
-# Browser application
 NEXT_PUBLIC_API_URL="http://localhost:4000"
 ```
 
@@ -211,17 +219,17 @@ Generate the Telegram session encryption key:
 openssl rand -base64 32
 ```
 
-Use the generated value for `TELEGRAM_SESSION_KEY`. Keep this value secret and persistent. Never commit your real `.env` file.
+Keep the generated key secret and persistent. Never commit your real `.env` file.
 
 ### 3. Install dependencies
 
-Install the frontend dependencies from the repository root:
+Frontend:
 
 ```bash
 npm install
 ```
 
-Install the API dependencies:
+API:
 
 ```bash
 cd server
@@ -231,20 +239,22 @@ cd ..
 
 ### 4. Set up the database
 
-Make sure PostgreSQL is running and the database named in `DATABASE_URL` exists. Then run the Prisma migrations from the repository root:
+Make sure PostgreSQL is running and the database specified in `DATABASE_URL` exists.
+
+Run the Prisma commands from the repository root:
 
 ```bash
 npx prisma generate
 npx prisma migrate deploy
 ```
 
-For local development when creating or modifying migrations, use:
+For local development when creating or modifying migrations:
 
 ```bash
 npx prisma migrate dev
 ```
 
-### 5. Run the API and frontend
+### 5. Run the application
 
 Start the API in one terminal:
 
@@ -253,58 +263,60 @@ cd server
 npm run dev
 ```
 
-Start the frontend in another terminal from the repository root:
+Start the frontend in another terminal:
 
 ```bash
 npm run dev
 ```
 
-The default local addresses are:
+Default local addresses:
 
-- Web application: http://localhost:3000
-- API: http://localhost:4000
-- API health check: http://localhost:4000/health
+- Web application: `http://localhost:3000`
+- API: `http://localhost:4000`
+- API health check: `http://localhost:4000/health`
 
-The API health endpoint checks database connectivity. A healthy response confirms that the API can reach PostgreSQL; it does not verify Telegram connectivity.
+The health endpoint checks database connectivity; it does not independently verify Telegram connectivity.
 
 ## Project Status
 
-Vault is actively being migrated from its original browser-only design to a hybrid architecture with a dedicated API and database.
-
 | Component | Status |
-| --- | --- |
+|---|---|
 | Main file-manager UI and navigation | Implemented |
-| Local folders, file index, favorites, recent, and trash | Implemented client-side |
-| Browser-side AES-256-GCM file encryption | Implemented |
-| Browser-side Telegram upload/download | Implemented; still uses the legacy browser Telegram client |
-| Large-file multipart upload and resume metadata | Implemented client-side |
-| JSON file-index export/import | Implemented client-side |
-| Vault account registration and login | Implemented in API |
-| Cookie-based API sessions | Implemented in API |
-| PostgreSQL + Prisma foundation and migrations | Implemented |
-| Telegram phone/code/2FA authentication | Implemented in API |
-| Encrypted Telegram session persistence | Implemented in API |
-| Telegram account status and disconnect endpoints | Implemented in API |
-| Encrypted file-key record in Saved Messages via API | Implemented |
-| Move file upload/download operations to API | In progress / not yet implemented |
-| Persist file/folder operations through authenticated API | Not yet implemented |
-| Production deployment and security review | Not documented as complete |
+| Local folders, favorites, recent files and trash | Implemented client-side |
+| Browser-side AES-256-GCM encryption/decryption | Implemented |
+| Backend Telegram file upload | Implemented |
+| Backend Telegram file download | Implemented |
+| Encrypted multipart transfers | Implemented |
+| Large-file upload checkpoints and resume | Implemented |
+| Upload cancellation and retry handling | Implemented |
+| Telegram file verification and deletion | Implemented |
+| Vault account registration and login | Implemented |
+| Cookie-based API sessions | Implemented |
+| PostgreSQL and Prisma foundation | Implemented |
+| Telegram phone/code/2FA authentication | Implemented |
+| Encrypted Telegram session persistence | Implemented |
+| Telegram account status and disconnect | Implemented |
+| Encrypted file-key record in Saved Messages | Implemented |
+| Persistent file/folder metadata through API | Pending |
+| Comprehensive integration and recovery testing | Pending |
+| Production deployment and security review | Pending |
 
 ## Roadmap
 
-- [ ] Move Telegram file uploads and downloads from the browser client to authenticated API routes.
-- [ ] Persist file and folder metadata through the backend instead of relying solely on IndexedDB.
-- [ ] Add integration tests for the complete authentication and file lifecycle.
-- [ ] Validate transfer recovery, Telegram rate limits, and session restoration under real network failures.
-- [ ] Complete deployment configuration, operational documentation, and a security review.
+- [ ] Persist file and folder metadata through the backend.
+- [ ] Add comprehensive integration tests for authentication and the complete file lifecycle.
+- [ ] Further validate transfer recovery under network failures and Telegram rate limits.
+- [ ] Improve cross-device metadata synchronization.
+- [ ] Complete deployment configuration and operational documentation.
+- [ ] Conduct a security review.
 
 ## Contributing
 
-Contributions, bug reports, and suggestions are welcome. For substantial changes, open an issue first so the approach can be discussed before implementation.
+Contributions, bug reports and suggestions are welcome. For substantial changes, open an issue first so the approach can be discussed before implementation.
 
 ## Disclaimer
 
-Vault is an independent project and is not affiliated with, endorsed by, or officially connected to Telegram. Telegram is a trademark of its respective owner. Use the project in accordance with Telegram's terms and applicable laws.
+Vault is an independent project and is not affiliated with, endorsed by or officially connected to Telegram. Telegram is a trademark of its respective owner. Use this project in accordance with Telegram's terms and applicable laws.
 
 ---
 
