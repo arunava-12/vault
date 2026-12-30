@@ -69,8 +69,7 @@
 
 If you enjoy vault, you can support it with crypto:
 
-- **BTC**: `bc1qf2pnd0uglrq58h0vnvh5p0rajz8w8lgdey00zc`
-- **SOL**: `DNf9BRzBXEfudCw8g6JXQ3wJjZ5Su1ddfL5Pchkcyaf5`
+will come up gng !!!
 
 <br>
 
