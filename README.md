@@ -55,6 +55,59 @@ Vault is currently under active development. The frontend file-transfer path and
 
 Vault now has a frontend and a separate API service.
 
+### High-level system architecture
+
+```mermaid
+flowchart TB
+    U([User]) -->|HTTPS| WEB
+
+    subgraph CLIENT["Browser · Next.js application"]
+        WEB["Next.js / React UI"]
+        STATE["Zustand state"]
+        CRYPTO["Web Crypto API<br/>AES-256-GCM"]
+        LOCAL[("IndexedDB · Dexie<br/>file index · folders · settings<br/>thumbnails · upload checkpoints")]
+        TGWEB["Browser Telegram client<br/>MTProto · current file transfers"]
+        WEB <--> STATE
+        WEB <--> LOCAL
+        WEB --> CRYPTO
+        CRYPTO --> TGWEB
+    end
+
+    WEB <-->|JSON API · HTTP-only session cookie| API
+
+    subgraph SERVER["Vault API · Fastify / TypeScript"]
+        API["Fastify API"]
+        AUTH["Vault authentication<br/>Argon2id · session validation"]
+        TGAUTH["Telegram auth service<br/>OTP · 2FA · account status"]
+        KEYREC["File-key record service"]
+        SCRYPT["Telegram session crypto<br/>AES-256-GCM"]
+        API --> AUTH
+        API --> TGAUTH
+        API --> KEYREC
+        TGAUTH --> SCRYPT
+    end
+
+    subgraph DATA["Persistent services"]
+        DB[("PostgreSQL<br/>Prisma · users · sessions<br/>Telegram account + encrypted session")]
+        TG[("Telegram MTProto<br/>Saved Messages<br/>encrypted file objects + key record")]
+    end
+
+    AUTH <--> DB
+    SCRYPT <--> DB
+    TGAUTH <--> TG
+    KEYREC <--> TG
+    TGWEB <-->|Encrypted file chunks<br/>upload / download| TG
+
+    classDef client fill:#e8f1ff,stroke:#4b83c3,color:#142b45
+    classDef server fill:#eaf8ef,stroke:#45996a,color:#173b27
+    classDef data fill:#fff3df,stroke:#c58b36,color:#4b3210
+    class WEB,STATE,CRYPTO,LOCAL,TGWEB client
+    class API,AUTH,TGAUTH,KEYREC,SCRYPT server
+    class DB,TG data
+```
+
+> **Current implementation boundary:** the Fastify API owns Vault authentication, Telegram login/session persistence, account management, and the encrypted file-key record. File upload/download still use the browser-side Telegram client. The diagram shows that existing split; the browser-to-Telegram transfer path is intended to move behind authenticated API routes.
+
 | Area | Current implementation |
 | --- | --- |
 | Web application | Next.js App Router, React, TypeScript |
