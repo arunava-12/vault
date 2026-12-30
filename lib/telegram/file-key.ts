@@ -1,45 +1,108 @@
 import { newRawFileKey } from "@/lib/crypto/file-crypto";
-import { openWithPassword, sealWithPassword, VaultError } from "@/lib/vault/vault";
-import { getClient } from "./client";
-import { getTelegram } from "./loader";
+import {
+  openWithPassword,
+  sealWithPassword,
+} from "@/lib/vault/vault";
+import { apiRequest } from "@/lib/api/client";
 
-/**
- * The account's file key is kept in Saved Messages, encrypted with the vault password
- * (same PBKDF2 + AES-GCM format as the local vault). Any device can recover it after signing
- * in to Telegram and entering the password; Telegram only ever sees ciphertext.
- */
 const PREFIX = "vault-key:v1:";
-const NOTE = "\n\n🔐 vault encryption key (password-protected). Don't delete this message: without it your encrypted files can't be opened on a new device.";
 
-async function findKeyMessage() {
-  const { Api } = await getTelegram();
-  const me = new Api.InputPeerSelf();
-  const isKey = (m: unknown): m is InstanceType<typeof Api.Message> => m instanceof Api.Message && m.message.startsWith(PREFIX);
-  // Pinned first (we pin it), then full-text search as a fallback — creating a second key would split files across keys.
-  const pinned = await getClient().getMessages(me, { filter: new Api.InputMessagesFilterPinned(), limit: 50 });
-  return pinned.find(isKey) ?? (await getClient().getMessages(me, { search: "vault-key", limit: 20 })).find(isKey);
+const NOTE =
+  "\n\n🔐 vault encryption key (password-protected). Don't delete this message: without it your encrypted files can't be opened on a new device.";
+
+interface FileKeyResponse {
+  record: string | null;
 }
 
-const encode = async (password: string, fileKey: string) => PREFIX + JSON.stringify(await sealWithPassword(password, { fileKey })) + NOTE;
+interface FileKeySaveResponse {
+  saved: boolean;
+  updated: boolean;
+}
 
-/** Read the file key from Saved Messages (throws WRONG_PASSWORD if it was sealed with another password), or create one. */
-export async function loadOrCreateFileKey(password: string): Promise<string> {
-  const msg = await findKeyMessage();
-  if (msg) {
-    const v = (await openWithPassword(password, JSON.parse(msg.message.slice(PREFIX.length).split("\n")[0]))) as { fileKey?: unknown };
-    if (typeof v?.fileKey !== "string") throw new VaultError("The stored encryption key is unreadable.", "CORRUPT");
-    return v.fileKey;
+async function encode(
+  password: string,
+  fileKey: string,
+): Promise<string> {
+  const encrypted = await sealWithPassword(password, { fileKey });
+
+  return PREFIX + JSON.stringify(encrypted) + NOTE;
+}
+
+async function getStoredRecord(): Promise<string | null> {
+  const response = await apiRequest<FileKeyResponse>(
+    "/telegram/file-key",
+  );
+
+  return response.record;
+}
+
+async function saveRecord(record: string): Promise<void> {
+  await apiRequest<FileKeySaveResponse>(
+    "/telegram/file-key",
+    {
+      method: "PUT",
+      body: JSON.stringify({ record }),
+    },
+  );
+}
+
+function decodeRecord(record: string): unknown {
+  if (!record.startsWith(PREFIX)) {
+    throw new Error("Invalid Telegram file-key record.");
   }
+
+  const encryptedJson = record
+    .slice(PREFIX.length)
+    .split("\n", 1)[0];
+
+  try {
+    return JSON.parse(encryptedJson);
+  } catch {
+    throw new Error("Telegram file-key record is corrupted.");
+  }
+}
+
+/**
+ * Retrieve the existing file encryption key from Telegram Saved Messages.
+ * Creates and stores a new password-protected key if one doesn't exist.
+ */
+export async function loadOrCreateFileKey(
+  password: string,
+): Promise<string> {
+  const existingRecord = await getStoredRecord();
+
+  if (existingRecord) {
+    const encrypted = decodeRecord(existingRecord);
+    const secret = await openWithPassword(password, encrypted);
+
+    if (
+      !secret ||
+      typeof secret !== "object" ||
+      !("fileKey" in secret) ||
+      typeof secret.fileKey !== "string"
+    ) {
+      throw new Error("Invalid file encryption key.");
+    }
+
+    return secret.fileKey;
+  }
+
   const fileKey = newRawFileKey();
-  const sent = await getClient().sendMessage("me", { message: await encode(password, fileKey) });
-  await getClient().pinMessage("me", sent, { notify: false }).catch(() => {}); // pin is only a lookup aid
+  const record = await encode(password, fileKey);
+
+  await saveRecord(record);
+
   return fileKey;
 }
 
-/** After a password change: re-encrypt the stored key with the new password. */
-export async function rewrapFileKey(password: string, fileKey: string) {
-  const msg = await findKeyMessage();
-  const text = await encode(password, fileKey);
-  if (msg) await getClient().editMessage("me", { message: msg.id, text });
-  else await getClient().pinMessage("me", await getClient().sendMessage("me", { message: text }), { notify: false }).catch(() => {});
+/**
+ * Re-encrypt the existing file key with a new Vault password.
+ */
+export async function rewrapFileKey(
+  password: string,
+  fileKey: string,
+): Promise<void> {
+  const record = await encode(password, fileKey);
+
+  await saveRecord(record);
 }

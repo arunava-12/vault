@@ -69,12 +69,20 @@ export interface VaultRecord {
 }
 
 /** What lives inside the vault once decrypted. Never persisted in plaintext. */
+/**
+ * Decrypted contents of the local vault.
+ *
+ * Legacy records may contain Telegram credentials.
+ * New records only contain the browser-side file encryption key.
+ */
 export interface VaultSecret {
-  session: string;
-  apiId: number;
-  apiHash: string;
-  /** Account file-encryption key (base64, 32 bytes). Also stored in Saved Messages, password-encrypted. */
-  fileKey?: string;
+  /** Legacy Telegram session. Retained for migration compatibility. */
+  session?: string;
+  apiId?: number;
+  apiHash?: string;
+
+  /** Account file-encryption key (base64, 32 bytes). */
+  fileKey?: string; 
 }
 
 /** Persisted state for resuming an interrupted upload after a reload. */

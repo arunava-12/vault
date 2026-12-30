@@ -11,16 +11,21 @@ export interface ApiHealth {
 export class ApiError extends Error {
   constructor(
     message: string,
-    public readonly status: number
+    public readonly status: number,
   ) {
     super(message);
     this.name = "ApiError";
   }
 }
 
+interface ApiErrorResponse {
+  error?: string;
+  message?: string;
+}
+
 export async function apiRequest<T>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
 ): Promise<T> {
   const headers = new Headers(options.headers);
 
@@ -39,10 +44,20 @@ export async function apiRequest<T>(
   });
 
   if (!response.ok) {
-    throw new ApiError(
-      `API request failed: ${response.status}`,
-      response.status
-    );
+    let message = `API request failed: ${response.status}`;
+
+    try {
+      const body = (await response.json()) as ApiErrorResponse;
+      message = body.error ?? body.message ?? message;
+    } catch {
+      // Keep the HTTP status message if the response isn't JSON.
+    }
+
+    throw new ApiError(message, response.status);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
   }
 
   return response.json() as Promise<T>;

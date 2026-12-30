@@ -8,6 +8,8 @@ import { prisma } from "./plugins/prisma";
 import { getSessionUser } from "./lib/session";
 import { healthRoutes } from "./routes/health";
 import { authRoutes } from "./routes/auth";
+import { telegramRoutes } from "./routes/telegram";
+import { shutdownTelegramClients } from "./lib/telegram-auth";
 
 dotenv.config({ path: resolve(__dirname, "../../.env") });
 
@@ -23,6 +25,7 @@ async function start() {
     await app.register(cors, {
       origin: process.env.FRONTEND_URL ?? "http://localhost:3000",
       credentials: true,
+      methods: ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"],
     });
 
     // Attach an authenticated user to every request.
@@ -57,6 +60,7 @@ async function start() {
 
     await app.register(healthRoutes);
     await app.register(authRoutes);
+    await app.register(telegramRoutes);
 
     const port = Number(process.env.PORT ?? 4000);
     const host = process.env.HOST ?? "127.0.0.1";
@@ -72,6 +76,7 @@ async function start() {
 
 async function shutdown() {
   await app.close();
+  await shutdownTelegramClients();
   await prisma.$disconnect();
   process.exit(0);
 }

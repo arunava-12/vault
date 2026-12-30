@@ -13,17 +13,15 @@ import {
   VaultError,
 } from "@/lib/vault/vault";
 import { importFileKey, setFileKey } from "@/lib/crypto/file-crypto";
-import { loadOrCreateFileKey, rewrapFileKey } from "@/lib/telegram/file-key";
-import * as tg from "@/lib/telegram/client";
-import { toTgError } from "@/lib/telegram/errors";
+import {
+  loadOrCreateFileKey,
+  rewrapFileKey,
+} from "@/lib/telegram/file-key";
+import { apiRequest } from "@/lib/api/client";
 import type { VaultRecord, VaultSecret } from "@/types";
 
-/**
- * Vault + Telegram connection lifecycle.
- * vault: loading → none | locked ⇄ unlocked
- * tg: disconnected → connecting → connected | expired | error
- */
 export type VaultState = "loading" | "none" | "locked" | "unlocked";
+
 export type TgState =
   | "disconnected"
   | "connecting"
@@ -31,11 +29,31 @@ export type TgState =
   | "expired"
   | "error";
 
+export interface TelegramAccount {
+  id: string;
+  firstName: string | null;
+  lastName?: string | null;
+  username: string | null;
+  phone: string;
+  premium?: boolean;
+  connectedAt: string;
+}
+
+interface TelegramAccountResponse {
+  connected: boolean;
+  account: TelegramAccount | null;
+}
+
+interface TelegramDisconnectResponse {
+  disconnected: boolean;
+  telegramRevoked: boolean;
+}
+
 interface SessionStore {
   vault: VaultState;
   tg: TgState;
   tgError: string | null;
-  account: tg.TgAccount | null;
+  account: TelegramAccount | null;
   key: CryptoKey | null;
   secret: VaultSecret | null;
 
@@ -68,38 +86,48 @@ const remember = (key: CryptoKey) =>
 const forgetKey = () => db.vault.delete(REMEMBER_KEY);
 
 let initOnce: Promise<void> | undefined;
-
-// Every account/session transition invalidates earlier asynchronous work.
 let sessionGeneration = 0;
 
 export const useSession = create<SessionStore>((set, get) => {
   async function connect(
-    secret: VaultSecret,
     generation: number = sessionGeneration,
   ) {
     if (generation !== sessionGeneration) return;
 
-    set({ tg: "connecting", tgError: null });
+    set({
+      tg: "connecting",
+      tgError: null,
+    });
 
     try {
-      const account = await tg.resumeSession(secret.session, {
-        apiId: secret.apiId,
-        apiHash: secret.apiHash,
-      });
+      const result = await apiRequest<TelegramAccountResponse>(
+        "/telegram/account",
+      );
 
       if (generation !== sessionGeneration) return;
-
-      set({ tg: "connected", account });
-    } catch (e) {
-      if (generation !== sessionGeneration) return;
-
-      const err = toTgError(e);
 
       set({
-        tg: err.code === "SESSION_EXPIRED" ? "expired" : "error",
-        tgError: err.message,
+        tg: result.connected ? "connected" : "disconnected",
+        account: result.connected ? result.account : null,
+        tgError: null,
+      });
+
+      return result;
+    } catch (error) {
+      if (generation !== sessionGeneration) return;
+
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Unable to connect to Telegram.";
+
+      set({
+        tg: "error",
+        tgError: message,
         account: null,
       });
+
+      return undefined;
     }
   }
 
@@ -115,22 +143,37 @@ export const useSession = create<SessionStore>((set, get) => {
     password: string,
     generation: number = sessionGeneration,
   ) {
-    const { secret: s, key } = get();
+    const { secret: currentSecret, key } = get();
 
-    if (!s || s.fileKey || !key || get().tg !== "connected") return;
+    if (
+      !currentSecret ||
+      currentSecret.fileKey ||
+      !key ||
+      get().tg !== "connected"
+    ) {
+      return;
+    }
 
     try {
       const fileKey = await loadOrCreateFileKey(password);
 
       if (generation !== sessionGeneration) return;
 
-      const secret = { ...s, fileKey };
-      const rec = await readVault();
+      const secret = {
+        ...currentSecret,
+        fileKey,
+      };
+
+      const record = await readVault();
 
       if (generation !== sessionGeneration) return;
 
-      if (rec) {
-        const updatedRecord = await resealVault(key, rec, secret);
+      if (record) {
+        const updatedRecord = await resealVault(
+          key,
+          record,
+          secret,
+        );
 
         if (generation !== sessionGeneration) return;
 
@@ -140,14 +183,20 @@ export const useSession = create<SessionStore>((set, get) => {
       if (generation !== sessionGeneration) return;
 
       set({ secret });
+
       await applyFileKey(secret);
-    } catch (e) {
+    } catch (error) {
       if (generation !== sessionGeneration) return;
 
       toast.error(
-        e instanceof VaultError && e.code === "WRONG_PASSWORD"
-          ? "Your files are encrypted with the vault password from another device. Change this device's password to that one to upload and open files."
-          : `Couldn't set up file encryption: ${toTgError(e).message}`,
+        error instanceof VaultError &&
+          error.code === "WRONG_PASSWORD"
+          ? "Your files are encrypted with a different Vault password. Use that password to access your files."
+          : `Couldn't set up file encryption: ${
+              error instanceof Error
+                ? error.message
+                : "Unknown error"
+            }`,
       );
     }
   }
@@ -161,7 +210,6 @@ export const useSession = create<SessionStore>((set, get) => {
     secret: null,
 
     async resetForAccountSwitch() {
-      // Invalidate all outstanding operations immediately.
       sessionGeneration++;
       initOnce = undefined;
 
@@ -176,7 +224,7 @@ export const useSession = create<SessionStore>((set, get) => {
         secret: null,
       });
 
-      await tg.disconnect();
+      // Do not disconnect the backend Telegram session.
     },
 
     init() {
@@ -192,46 +240,52 @@ export const useSession = create<SessionStore>((set, get) => {
           return;
         }
 
-        const rem = (await db.vault.get(REMEMBER_KEY))
-          ?.value as RememberedKey | undefined;
+        const rememberedKey = (
+          await db.vault.get(REMEMBER_KEY)
+        )?.value as RememberedKey | undefined;
 
         if (generation !== sessionGeneration) return;
 
-        if (rem && rem.expiresAt > Date.now()) {
+        if (
+          rememberedKey &&
+          rememberedKey.expiresAt > Date.now()
+        ) {
           try {
-            const secret = await openVault(rem.key, record);
+            const secret = await openVault(
+              rememberedKey.key,
+              record,
+            );
 
             if (generation !== sessionGeneration) return;
 
             if (!secret.fileKey) {
               throw new Error(
-                "password needed once to set up file encryption",
+                "Vault password required to initialize file encryption.",
               );
             }
 
-            await remember(rem.key);
+            await remember(rememberedKey.key);
             await applyFileKey(secret);
 
             if (generation !== sessionGeneration) return;
 
             set({
               vault: "unlocked",
-              key: rem.key,
+              key: rememberedKey.key,
               secret,
             });
 
-            void connect(secret, generation);
+            void connect(generation);
+
             return;
           } catch {
             if (generation !== sessionGeneration) return;
-
-            // Fall through to password prompt if the remembered key is invalid.
           }
         }
 
-        if (generation !== sessionGeneration) return;
-
-        if (rem) await forgetKey();
+        if (rememberedKey) {
+          await forgetKey();
+        }
 
         if (generation === sessionGeneration) {
           set({ vault: "locked" });
@@ -250,7 +304,10 @@ export const useSession = create<SessionStore>((set, get) => {
         return;
       }
 
-      const { secret, key } = await unlockVault(password, record);
+      const { secret, key } = await unlockVault(
+        password,
+        record,
+      );
 
       if (generation !== sessionGeneration) return;
 
@@ -259,21 +316,29 @@ export const useSession = create<SessionStore>((set, get) => {
 
       if (generation !== sessionGeneration) return;
 
-      set({ vault: "unlocked", key, secret });
+      set({
+        vault: "unlocked",
+        key,
+        secret,
+      });
 
-      void connect(secret, generation).then(() =>
-        ensureFileKey(password, generation),
-      );
+      const result = await connect(generation);
+
+      if (
+        generation === sessionGeneration &&
+        result?.connected
+      ) {
+        await ensureFileKey(password, generation);
+      }
     },
 
     async lock() {
-      // Invalidate any pending connect or initialization.
       sessionGeneration++;
       initOnce = undefined;
 
       await forgetKey();
+
       setFileKey(null);
-      await tg.disconnect();
 
       const record = await readVault();
 
@@ -281,49 +346,60 @@ export const useSession = create<SessionStore>((set, get) => {
         vault: record ? "locked" : "none",
         key: null,
         secret: null,
-        tg: "disconnected",
-        account: null,
-        tgError: null,
+        // Telegram remains connected on the backend.
       });
     },
 
     async reconnect() {
-      const s = get().secret;
       const generation = sessionGeneration;
 
-      if (s) await connect(s, generation);
+      await connect(generation);
     },
 
     async saveLogin(password) {
       const generation = sessionGeneration;
-      const creds = tg.getCreds();
 
-      if (!creds) {
-        throw new Error("No Telegram login in progress.");
+      // The backend must already have completed Telegram authentication.
+      const result = await connect(generation);
+
+      if (generation !== sessionGeneration) return;
+
+      if (!result?.connected || !result.account) {
+        throw new Error(
+          "Telegram authentication was not completed. Please try again.",
+        );
       }
-
-      let secret: VaultSecret = {
-        session: tg.exportSession(),
-        apiId: creds.apiId,
-        apiHash: creds.apiHash,
-        fileKey: get().secret?.fileKey,
-      };
 
       const existing = await readVault();
 
       if (generation !== sessionGeneration) return;
 
-      const { key } = get();
+      const current = get();
+      let secret: VaultSecret = {
+        fileKey: current.secret?.fileKey,
+      };
 
-      if (existing && key && !password) {
-        const updatedRecord = await resealVault(key, existing, secret);
+      if (existing && current.key && !password) {
+        if (!secret.fileKey) {
+          throw new Error(
+            "Enter your Vault password to initialize file encryption.",
+          );
+        }
+
+        const updatedRecord = await resealVault(
+          current.key,
+          existing,
+          secret,
+        );
 
         if (generation !== sessionGeneration) return;
 
         await writeVault(updatedRecord);
       } else {
         if (!password) {
-          throw new Error("Create a vault password to protect your session.");
+          throw new Error(
+            "Create or enter a Vault password to protect your encryption key.",
+          );
         }
 
         checkPasswordStrength(password);
@@ -333,32 +409,35 @@ export const useSession = create<SessionStore>((set, get) => {
 
           if (generation !== sessionGeneration) return;
 
-          secret = { ...secret, fileKey };
-        } catch (e) {
+          secret = {
+            fileKey,
+          };
+        } catch (error) {
           if (generation !== sessionGeneration) return;
 
-          if (e instanceof VaultError && e.code === "WRONG_PASSWORD") {
+          if (
+            error instanceof VaultError &&
+            error.code === "WRONG_PASSWORD"
+          ) {
             throw new Error(
-              "This Telegram account already has encrypted vault files. Enter the vault password you used before.",
+              "This Telegram account already has encrypted Vault files. Enter the Vault password you used previously.",
             );
           }
 
-          throw e;
+          throw error;
         }
 
-        const v = await createVault(password, secret);
+        const vault = await createVault(password, secret);
 
         if (generation !== sessionGeneration) return;
 
-        await writeVault(v.record);
-        await remember(v.key);
+        await writeVault(vault.record);
+        await remember(vault.key);
 
-        set({ key: v.key });
+        set({ key: vault.key });
       }
 
       if (generation !== sessionGeneration) return;
-
-      set({ secret });
 
       await applyFileKey(secret);
 
@@ -366,9 +445,11 @@ export const useSession = create<SessionStore>((set, get) => {
 
       set({
         vault: "unlocked",
+        secret,
+        key: get().key,
         tg: "connected",
+        account: result.account,
         tgError: null,
-        account: tg.getAccount(),
       });
     },
 
@@ -379,49 +460,63 @@ export const useSession = create<SessionStore>((set, get) => {
       if (generation !== sessionGeneration) return;
 
       if (!record) {
-        throw new Error("No stored credentials.");
+        throw new Error("No stored Vault credentials.");
       }
 
       const fileKey = get().secret?.fileKey;
 
       if (fileKey && get().tg !== "connected") {
         throw new Error(
-          "Connect Telegram first: the encryption key in your Saved Messages has to be re-locked with the new password.",
+          "Connect Telegram first so the encryption key in Saved Messages can be updated.",
         );
       }
 
-      const v = await changeVaultPassword(oldPw, newPw, record);
+      const vault = await changeVaultPassword(
+        oldPw,
+        newPw,
+        record,
+      );
 
       if (generation !== sessionGeneration) return;
 
+      // Update Telegram's encrypted key before replacing the local vault.
       if (fileKey) {
         await rewrapFileKey(newPw, fileKey);
 
         if (generation !== sessionGeneration) return;
       }
 
-      await writeVault(v.record);
-      await remember(v.key);
+      await writeVault(vault.record);
+      await remember(vault.key);
 
       if (generation !== sessionGeneration) return;
 
-      set({ key: v.key });
+      set({
+        key: vault.key,
+      });
     },
 
     async forget(revoke) {
-      const generation = sessionGeneration;
+      sessionGeneration++;
+      initOnce = undefined;
 
       if (revoke) {
-        await tg.logOut();
-      } else {
-        await tg.disconnect();
+        const result = await apiRequest<TelegramDisconnectResponse>(
+          "/telegram/disconnect",
+          {
+            method: "POST",
+          },
+        );
+
+        if (!result.disconnected) {
+          throw new Error("Unable to disconnect Telegram.");
+        }
       }
 
-      if (generation !== sessionGeneration) return;
-
-      await db.vault.bulkDelete([VAULT_KEY, REMEMBER_KEY]);
-
-      if (generation !== sessionGeneration) return;
+      await db.vault.bulkDelete([
+        VAULT_KEY,
+        REMEMBER_KEY,
+      ]);
 
       setFileKey(null);
 
@@ -429,8 +524,8 @@ export const useSession = create<SessionStore>((set, get) => {
         vault: "none",
         key: null,
         secret: null,
-        tg: "disconnected",
-        account: null,
+        tg: revoke ? "disconnected" : get().tg,
+        account: revoke ? null : get().account,
         tgError: null,
       });
     },
