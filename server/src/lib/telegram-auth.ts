@@ -1,3 +1,5 @@
+import bigInt from "big-integer";
+import { randomBytes } from "node:crypto";
 import { Api, type TelegramClient } from "teleproto";
 import { createTelegramClient } from "./telegram-client";
 import {
@@ -6,6 +8,8 @@ import {
   getTelegramSession,
   deleteTelegramAccount,
 } from "./telegram-persistence";
+import { PassThrough } from "node:stream";
+import { once } from "node:events";
 
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 1000;
@@ -296,6 +300,146 @@ export function getActiveTelegramClient(userId: string) {
 }
 
 const FILE_KEY_PREFIX = "vault-key:v1:";
+
+/**
+ * Run an operation using the user's restored Telegram client.
+ * Operations are serialized per user to protect the shared client.
+ */
+export async function runTelegramOperation<T>(
+  userId: string,
+  operation: (client: TelegramClient) => Promise<T>
+): Promise<T> {
+  return withUserLock(userId, async () => {
+    const client = await getOrRestoreTelegramClient(userId);
+    return operation(client);
+  });
+}
+
+/**
+ * Upload one already-encrypted file part to Telegram.
+ * The backend receives ciphertext only.
+ */
+export async function saveTelegramFilePart(
+  userId: string,
+  input: {
+    fileId: string;
+    part: number;
+    totalParts: number;
+    bytes: Buffer;
+    isBig: boolean;
+  }
+): Promise<boolean> {
+  return runTelegramOperation(userId, async (client) => {
+    const fileId = bigInt(input.fileId);
+
+    if (input.isBig) {
+      return client.invoke(
+        new Api.upload.SaveBigFilePart({
+          fileId,
+          filePart: input.part,
+          fileTotalParts: input.totalParts,
+          bytes: input.bytes,
+        })
+      );
+    }
+
+    return client.invoke(
+      new Api.upload.SaveFilePart({
+        fileId,
+        filePart: input.part,
+        bytes: input.bytes,
+      })
+    );
+  });
+}
+
+/**
+ * Finalize uploaded ciphertext parts as a document in Telegram Saved Messages.
+ * The filename and MIME type are deliberately generic to avoid exposing metadata.
+ */
+export async function finalizeTelegramFileUpload(
+  userId: string,
+  input: {
+    fileId: string;
+    totalParts: number;
+    fileName: string;
+    isBig: boolean;
+  }
+) {
+  return runTelegramOperation(userId, async (client) => {
+    const fileId = bigInt(input.fileId);
+
+    const uploadedFile = input.isBig
+      ? new Api.InputFileBig({
+          id: fileId,
+          parts: input.totalParts,
+          name: input.fileName,
+        })
+      : new Api.InputFile({
+          id: fileId,
+          parts: input.totalParts,
+          name: input.fileName,
+          md5Checksum: "",
+        });
+
+    const randomId = bigInt(randomBytes(8).toString("hex"), 16).and(
+      bigInt("9223372036854775807")
+    );
+
+    const updates = await client.invoke(
+      new Api.messages.SendMedia({
+        peer: new Api.InputPeerSelf(),
+        media: new Api.InputMediaUploadedDocument({
+          file: uploadedFile,
+          mimeType: "application/octet-stream",
+          attributes: [
+            new Api.DocumentAttributeFilename({
+              fileName: input.fileName,
+            }),
+          ],
+          forceFile: true,
+        }),
+        message: "",
+        randomId,
+      })
+    );
+
+    const list =
+      updates instanceof Api.Updates ||
+      updates instanceof Api.UpdatesCombined
+        ? updates.updates
+        : [];
+
+    for (const update of list) {
+      if (
+        (update instanceof Api.UpdateNewMessage ||
+          update instanceof Api.UpdateNewChannelMessage) &&
+        update.message instanceof Api.Message
+      ) {
+        const media = update.message.media;
+        const document =
+          media instanceof Api.MessageMediaDocument &&
+          media.document instanceof Api.Document
+            ? media.document
+            : undefined;
+
+        return {
+          tg: {
+            chatId: "me",
+            messageId: update.message.id,
+            documentId: document?.id.toString(),
+            accessHash: document?.accessHash.toString(),
+            dcId: document?.dcId,
+          },
+        };
+      }
+    }
+
+    throw new Error(
+      "Upload finished but Telegram did not return the new message."
+    );
+  });
+}
 
 async function getOrRestoreTelegramClient(
   userId: string
@@ -588,4 +732,61 @@ export async function shutdownTelegramClients() {
       client.disconnect().catch(() => {})
     )
   );
+}
+
+/**
+ * Stream a Telegram document from Saved Messages.
+ * Telegram operations remain serialized until the complete stream finishes.
+ * Only encrypted file bytes are returned to the caller.
+ */
+export function streamTelegramFile(
+  userId: string,
+  messageId: number,
+  signal?: AbortSignal,
+): PassThrough {
+  const output = new PassThrough();
+
+  void runTelegramOperation(userId, async (client) => {
+    if (signal?.aborted) {
+      throw new Error("Download cancelled");
+    }
+
+    const messages = await client.getMessages("me", {
+      ids: [messageId],
+    });
+
+    const message = messages[0];
+
+    if (
+      !(message instanceof Api.Message) ||
+      !(message.media instanceof Api.MessageMediaDocument)
+    ) {
+      throw new Error("Telegram document not found");
+    }
+
+    const source = client.iterDownload(message.media, {
+      requestSize: 512 * 1024,
+      signal,
+    });
+
+    for await (const chunk of source) {
+      if (signal?.aborted || output.destroyed) {
+        throw new Error("Download cancelled");
+      }
+
+      if (!output.write(chunk)) {
+        await once(output, "drain");
+      }
+    }
+  })
+    .then(() => {
+      if (!output.destroyed) output.end();
+    })
+    .catch((error: unknown) => {
+      output.destroy(
+        error instanceof Error ? error : new Error("Telegram download failed"),
+      );
+    });
+
+  return output;
 }

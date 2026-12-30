@@ -1,4 +1,5 @@
 import type { FileEntry } from "@/types";
+import { apiDownload } from "@/lib/api/client";
 import { getClient } from "./client";
 import { getTelegram } from "./loader";
 import { TgError, toTgError } from "./errors";
@@ -27,31 +28,75 @@ export interface DownloadOpts {
  * Download straight from Telegram's DC to the browser.
  * Without a sink the file is assembled as a Blob (memory-bound); with a sink it streams to disk.
  */
-export async function downloadFile(f: FileEntry, { signal, onProgress, sink }: DownloadOpts = {}): Promise<Blob | null> {
-  const { Api } = await getTelegram();
+async function* responseChunks(
+  body: ReadableStream<Uint8Array>,
+): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
+
   try {
-    const key = f.enc ? requireFileKey() : null; // fail before downloading anything if locked
-    const msg = await withRetry(() => fetchMessage(Api, f), signal);
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) yield value;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/**
+ * Download encrypted bytes through the Vault backend.
+ * Decryption remains in the browser; the backend never receives the file key.
+ */
+export async function downloadFile(
+  f: FileEntry,
+  { signal, onProgress, sink }: DownloadOpts = {},
+): Promise<Blob | null> {
+  try {
+    const key = f.enc ? requireFileKey() : null;
     const chunks: BlobPart[] = [];
     let received = 0;
+
     onProgress?.(0, f.size);
-    const raw = getClient().iterDownload({ file: msg.media, requestSize: f.enc ? ENC_PART : CHUNK, msgData: [new Api.InputPeerSelf(), msg.id] });
-    const source = key && f.enc ? decryptStream(key, f.enc, f.size, raw as AsyncIterable<Uint8Array>) : raw;
+
+    const response = await apiDownload(
+      `/telegram/download/${f.tg.messageId}`,
+      signal,
+    );
+
+    if (!response.body) {
+      throw new TgError("NETWORK", "The download response has no file stream.");
+    }
+
+    const raw = responseChunks(response.body);
+    const source = key && f.enc
+      ? decryptStream(key, f.enc, f.size, raw)
+      : raw;
+
     for await (const chunk of source) {
-      if (signal?.aborted) throw new TgError("CANCELLED", "Cancelled.");
-      if (sink) await sink.write(chunk as unknown as Uint8Array<ArrayBuffer>);
-      else chunks.push(chunk as unknown as Uint8Array<ArrayBuffer>);
+      if (signal?.aborted) {
+        throw new TgError("CANCELLED", "Cancelled.");
+      }
+
+      if (sink) {
+        await sink.write(chunk as Uint8Array<ArrayBuffer>);
+      } else {
+        chunks.push(chunk as Uint8Array<ArrayBuffer>);
+      }
+
       received += chunk.length;
       onProgress?.(received, f.size);
     }
+
     if (sink) {
       await sink.close();
       return null;
     }
+
     return new Blob(chunks, { type: f.mime });
-  } catch (e) {
+  } catch (error) {
     if (sink) await sink.abort().catch(() => {});
-    throw toTgError(e);
+    throw toTgError(error);
   }
 }
 
