@@ -13,6 +13,9 @@ import {
   saveTelegramFilePart,
   finalizeTelegramFileUpload,
   streamTelegramFile,
+  downloadTelegramThumbnail,
+  deleteTelegramMessages,
+  findMissingTelegramMessages,
 } from "../lib/telegram-auth";
 
 const phoneSchema = z.object({
@@ -33,6 +36,14 @@ const passwordSchema = z.object({
 const fileKeySchema = z.object({
   record: z.string().min(1).max(16_384).startsWith("vault-key:v1:"),
 });
+
+const telegramFileIdSchema = z
+  .string()
+  .regex(/^[1-9]\d{0,18}$/)
+  .refine(
+    (value) => BigInt(value) <= BigInt("9223372036854775807"),
+    "Invalid Telegram file ID",
+  );
 
 function getRpcErrorCode(error: unknown): string | undefined {
   if (
@@ -388,15 +399,19 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     async (request, reply) => {
-      const params = z.object({
-        fileId: z.string().regex(/^-?\d{1,20}$/),
-        part: z.coerce.number().int().min(0).max(7999),
-      }).safeParse(request.params);
+      const params = z
+        .object({
+          fileId: telegramFileIdSchema,
+          part: z.coerce.number().int().min(0).max(7999),
+        })
+        .safeParse(request.params);
 
-      const query = z.object({
-        totalParts: z.coerce.number().int().min(1).max(8000),
-        isBig: z.enum(["true", "false"]),
-      }).safeParse(request.query);
+      const query = z
+        .object({
+          totalParts: z.coerce.number().int().min(1).max(8000),
+          isBig: z.enum(["true", "false"]),
+        })
+        .safeParse(request.query);
 
       if (!params.success || !query.success) {
         return reply.code(400).send({
@@ -429,16 +444,13 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
       }
 
       try {
-        const saved = await saveTelegramFilePart(
-          request.user!.id,
-          {
-            fileId,
-            part,
-            totalParts,
-            bytes,
-            isBig: isBig === "true",
-          },
-        );
+        const saved = await saveTelegramFilePart(request.user!.id, {
+          fileId,
+          part,
+          totalParts,
+          bytes,
+          isBig: isBig === "true",
+        });
 
         if (!saved) {
           return reply.code(502).send({
@@ -448,6 +460,17 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
 
         return reply.code(200).send({ saved: true, part });
       } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+
+        if (
+          message === "UPLOAD_CONFIGURATION_MISMATCH" ||
+          message === "UPLOAD_NOT_ACCEPTING_CHUNKS"
+        ) {
+          return reply.code(409).send({
+            error: "Upload session conflict",
+          });
+        }
+
         request.log.error(
           { err: error, part },
           "Failed to upload encrypted Telegram file chunk",
@@ -459,7 +482,6 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
       }
     },
   );
-
 
   // Finalize uploaded encrypted parts as a Telegram document.
   app.post(
@@ -475,7 +497,7 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request, reply) => {
       const schema = z.object({
-        fileId: z.string().regex(/^-?\d{1,20}$/),
+        fileId: telegramFileIdSchema,
         totalParts: z.number().int().min(1).max(8000),
         fileName: z.string().regex(/^[a-f0-9]{16}\.bin$/),
         isBig: z.boolean(),
@@ -497,6 +519,18 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
 
         return reply.code(200).send(result);
       } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+
+        if (
+          message === "Upload configuration mismatch" ||
+          message === "Upload filename mismatch" ||
+          message === "Unable to initialize upload finalization state"
+        ) {
+          return reply.code(409).send({
+            error: "Upload finalization conflict",
+          });
+        }
+
         request.log.error(
           { err: error },
           "Failed to finalize encrypted Telegram upload",
@@ -565,5 +599,151 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
     },
   );
 
+  // Retrieve a Telegram-generated thumbnail for an unencrypted document.
+  app.get(
+    "/telegram/thumbnail/:messageId",
+    {
+      preHandler: [app.authenticate],
+      config: {
+        rateLimit: {
+          max: 120,
+          timeWindow: "15 minutes",
+        },
+      },
+    },
+    async (request, reply) => {
+      const parsed = z
+        .object({
+          messageId: z.string().regex(/^[1-9]\d{0,9}$/),
+        })
+        .safeParse(request.params);
 
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Invalid Telegram message ID" });
+      }
+
+      try {
+        const bytes = await downloadTelegramThumbnail(
+          request.user!.id,
+          Number(parsed.data.messageId),
+        );
+
+        if (!bytes)
+          return reply.code(404).send({ error: "Thumbnail not found" });
+
+        return reply
+          .code(200)
+          .header("Content-Type", "image/jpeg")
+          .header("Cache-Control", "private, no-store")
+          .header("X-Content-Type-Options", "nosniff")
+          .send(bytes);
+      } catch (error) {
+        request.log.error(
+          { err: error },
+          "Failed to download Telegram thumbnail",
+        );
+        return reply
+          .code(502)
+          .send({ error: "Unable to download Telegram thumbnail" });
+      }
+    },
+  );
+
+  // Permanently delete Telegram Saved Messages backing Vault files.
+  app.post(
+    "/telegram/files/delete",
+    {
+      preHandler: [app.authenticate],
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: "15 minutes",
+        },
+      },
+    },
+    async (request, reply) => {
+      const schema = z.object({
+        messageIds: z
+          .array(z.number().int().positive().max(2_147_483_647))
+          .max(8000),
+      });
+
+      const parsed = schema.safeParse(request.body);
+
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: "Invalid Telegram message IDs",
+        });
+      }
+
+      try {
+        const messageIds = [...new Set(parsed.data.messageIds)];
+
+        if (messageIds.length === 0) {
+          return reply.code(200).send({ deleted: 0 });
+        }
+
+        await deleteTelegramMessages(request.user!.id, messageIds);
+
+        return reply.code(200).send({
+          deleted: messageIds.length,
+        });
+      } catch (error) {
+        request.log.error({ err: error }, "Failed to delete Telegram files");
+
+        return reply.code(502).send({
+          error: "Unable to delete Telegram files",
+        });
+      }
+    },
+  );
+
+  // Verify whether Telegram messages still contain documents.
+  app.post(
+    "/telegram/files/verify",
+    {
+      preHandler: [app.authenticate],
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: "15 minutes",
+        },
+      },
+    },
+    async (request, reply) => {
+      const schema = z.object({
+        messageIds: z
+          .array(z.number().int().positive().max(2_147_483_647))
+          .max(8000),
+      });
+
+      const parsed = schema.safeParse(request.body);
+
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: "Invalid Telegram message IDs",
+        });
+      }
+
+      try {
+        const messageIds = [...new Set(parsed.data.messageIds)];
+
+        if (messageIds.length === 0) {
+          return reply.code(200).send({ missing: [] });
+        }
+
+        const missing = await findMissingTelegramMessages(
+          request.user!.id,
+          messageIds,
+        );
+
+        return reply.code(200).send({ missing });
+      } catch (error) {
+        request.log.error({ err: error }, "Failed to verify Telegram files");
+        return reply.code(502).send({
+          error: "Unable to verify Telegram files",
+        });
+      }
+    },
+  );
 };

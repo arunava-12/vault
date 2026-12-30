@@ -10,6 +10,7 @@ import {
 } from "./telegram-persistence";
 import { PassThrough } from "node:stream";
 import { once } from "node:events";
+import { prisma } from "../plugins/prisma";
 
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 1000;
@@ -30,7 +31,7 @@ const userOperations = new Map<string, Promise<void>>();
 
 async function withUserLock<T>(
   userId: string,
-  operation: () => Promise<T>
+  operation: () => Promise<T>,
 ): Promise<T> {
   const previous = userOperations.get(userId) ?? Promise.resolve();
 
@@ -98,10 +99,7 @@ const cleanupTimer = setInterval(() => {
 
 cleanupTimer.unref();
 
-async function completeLogin(
-  userId: string,
-  login: PendingLogin
-) {
+async function completeLogin(userId: string, login: PendingLogin) {
   try {
     const telegramUser = await login.client.getMe();
     const sessionString = login.client.session.save();
@@ -114,7 +112,7 @@ async function completeLogin(
       userId,
       telegramUser,
       sessionString,
-      login.phone
+      login.phone,
     );
 
     pendingLogins.delete(userId);
@@ -135,10 +133,7 @@ async function completeLogin(
 }
 
 // Internal login-start implementation.
-async function startTelegramLoginInternal(
-  userId: string,
-  phone: string
-) {
+async function startTelegramLoginInternal(userId: string, phone: string) {
   if (!userId || !phone) {
     throw new Error("User ID and phone number are required");
   }
@@ -157,10 +152,7 @@ async function startTelegramLoginInternal(
   try {
     await client.connect();
 
-    const result = await client.sendCode(
-      getCredentials(),
-      phone
-    );
+    const result = await client.sendCode(getCredentials(), phone);
 
     pendingLogins.set(userId, {
       client,
@@ -180,20 +172,12 @@ async function startTelegramLoginInternal(
   }
 }
 
-export async function startTelegramLogin(
-  userId: string,
-  phone: string
-) {
-  return withUserLock(userId, () =>
-    startTelegramLoginInternal(userId, phone)
-  );
+export async function startTelegramLogin(userId: string, phone: string) {
+  return withUserLock(userId, () => startTelegramLoginInternal(userId, phone));
 }
 
 // Internal OTP verification implementation.
-async function verifyTelegramCodeInternal(
-  userId: string,
-  code: string
-) {
+async function verifyTelegramCodeInternal(userId: string, code: string) {
   const login = pendingLogins.get(userId);
 
   if (!login || login.expiresAt <= Date.now()) {
@@ -207,14 +191,14 @@ async function verifyTelegramCodeInternal(
         phoneNumber: login.phone,
         phoneCodeHash: login.phoneCodeHash,
         phoneCode: code,
-      })
+      }),
     );
 
     if (authorization instanceof Api.auth.AuthorizationSignUpRequired) {
       await discardLogin(userId);
 
       throw new Error(
-        "This Telegram account requires signup, which Vault does not support."
+        "This Telegram account requires signup, which Vault does not support.",
       );
     }
 
@@ -237,19 +221,14 @@ async function verifyTelegramCodeInternal(
   }
 }
 
-export async function verifyTelegramCode(
-  userId: string,
-  code: string
-) {
-  return withUserLock(userId, () =>
-    verifyTelegramCodeInternal(userId, code)
-  );
+export async function verifyTelegramCode(userId: string, code: string) {
+  return withUserLock(userId, () => verifyTelegramCodeInternal(userId, code));
 }
 
 // Internal 2FA verification implementation.
 async function verifyTelegramPasswordInternal(
   userId: string,
-  password: string
+  password: string,
 ) {
   const login = pendingLogins.get(userId);
 
@@ -265,16 +244,13 @@ async function verifyTelegramPasswordInternal(
   let authError: unknown;
 
   try {
-    const user = await login.client.signInWithPassword(
-      getCredentials(),
-      {
-        password: async () => password,
-        onError: async (error) => {
-          authError = error;
-          return true;
-        },
-      }
-    );
+    const user = await login.client.signInWithPassword(getCredentials(), {
+      password: async () => password,
+      onError: async (error) => {
+        authError = error;
+        return true;
+      },
+    });
 
     if (!user) {
       throw new Error("Telegram authentication failed");
@@ -286,12 +262,9 @@ async function verifyTelegramPasswordInternal(
   }
 }
 
-export async function verifyTelegramPassword(
-  userId: string,
-  password: string
-) {
+export async function verifyTelegramPassword(userId: string, password: string) {
   return withUserLock(userId, () =>
-    verifyTelegramPasswordInternal(userId, password)
+    verifyTelegramPasswordInternal(userId, password),
   );
 }
 
@@ -307,7 +280,7 @@ const FILE_KEY_PREFIX = "vault-key:v1:";
  */
 export async function runTelegramOperation<T>(
   userId: string,
-  operation: (client: TelegramClient) => Promise<T>
+  operation: (client: TelegramClient) => Promise<T>,
 ): Promise<T> {
   return withUserLock(userId, async () => {
     const client = await getOrRestoreTelegramClient(userId);
@@ -315,10 +288,6 @@ export async function runTelegramOperation<T>(
   });
 }
 
-/**
- * Upload one already-encrypted file part to Telegram.
- * The backend receives ciphertext only.
- */
 export async function saveTelegramFilePart(
   userId: string,
   input: {
@@ -327,9 +296,38 @@ export async function saveTelegramFilePart(
     totalParts: number;
     bytes: Buffer;
     isBig: boolean;
-  }
+  },
 ): Promise<boolean> {
   return runTelegramOperation(userId, async (client) => {
+    const upload = await prisma.telegramUpload.upsert({
+      where: {
+        userId_fileId: {
+          userId,
+          fileId: input.fileId,
+        },
+      },
+      create: {
+        userId,
+        fileId: input.fileId,
+        totalParts: input.totalParts,
+        fileName: "",
+        isBig: input.isBig,
+        status: "UPLOADING",
+      },
+      update: {},
+    });
+
+    if (
+      upload.totalParts !== input.totalParts ||
+      upload.isBig !== input.isBig
+    ) {
+      throw new Error("UPLOAD_CONFIGURATION_MISMATCH");
+    }
+
+    if (upload.status !== "UPLOADING") {
+      throw new Error("UPLOAD_NOT_ACCEPTING_CHUNKS");
+    }
+
     const fileId = bigInt(input.fileId);
 
     if (input.isBig) {
@@ -339,7 +337,7 @@ export async function saveTelegramFilePart(
           filePart: input.part,
           fileTotalParts: input.totalParts,
           bytes: input.bytes,
-        })
+        }),
       );
     }
 
@@ -348,14 +346,14 @@ export async function saveTelegramFilePart(
         fileId,
         filePart: input.part,
         bytes: input.bytes,
-      })
+      }),
     );
   });
 }
 
 /**
  * Finalize uploaded ciphertext parts as a document in Telegram Saved Messages.
- * The filename and MIME type are deliberately generic to avoid exposing metadata.
+ * Persists the Telegram randomId so retries reuse the same identifier.
  */
 export async function finalizeTelegramFileUpload(
   userId: string,
@@ -364,10 +362,172 @@ export async function finalizeTelegramFileUpload(
     totalParts: number;
     fileName: string;
     isBig: boolean;
-  }
+  },
 ) {
   return runTelegramOperation(userId, async (client) => {
     const fileId = bigInt(input.fileId);
+
+    // Generate a candidate ID. It is persisted only if the upload
+    // does not already have one.
+    let generatedRandomId = bigInt(randomBytes(8).toString("hex"), 16).and(
+      bigInt("9223372036854775807"),
+    );
+
+    if (generatedRandomId.equals(bigInt(0))) {
+      generatedRandomId = bigInt(1);
+    }
+
+    // Retrieve or create the upload record.
+    const upload = await prisma.telegramUpload.upsert({
+      where: {
+        userId_fileId: {
+          userId,
+          fileId: input.fileId,
+        },
+      },
+      create: {
+        userId,
+        fileId: input.fileId,
+        totalParts: input.totalParts,
+        fileName: input.fileName,
+        isBig: input.isBig,
+        randomId: generatedRandomId.toString(),
+        status: "UPLOADING",
+      },
+      update: {},
+    });
+
+    // Validate immutable upload configuration.
+    if (
+      upload.totalParts !== input.totalParts ||
+      upload.isBig !== input.isBig
+    ) {
+      throw new Error("Upload configuration mismatch");
+    }
+
+    // Reject a different filename if finalization was already initialized.
+    if (upload.fileName && upload.fileName !== input.fileName) {
+      throw new Error("Upload filename mismatch");
+    }
+
+    // Initialize the filename and randomId only when they are missing.
+    // Conditional updates prevent replacing a previously persisted randomId.
+    await prisma.telegramUpload.updateMany({
+      where: {
+        id: upload.id,
+        fileName: "",
+      },
+      data: {
+        fileName: input.fileName,
+      },
+    });
+
+    await prisma.telegramUpload.updateMany({
+      where: {
+        id: upload.id,
+        randomId: null,
+      },
+      data: {
+        randomId: generatedRandomId.toString(),
+      },
+    });
+
+    // Reload the persisted values. Never use the newly generated candidate
+    // if another request already initialized the record.
+    const currentUpload = await prisma.telegramUpload.findUnique({
+      where: { id: upload.id },
+    });
+
+    if (
+      !currentUpload ||
+      currentUpload.fileName !== input.fileName ||
+      !currentUpload.randomId
+    ) {
+      throw new Error("Unable to initialize upload finalization state");
+    }
+
+    // Return the previously finalized document instead of sending again.
+    if (
+      currentUpload.status === "COMPLETED" &&
+      currentUpload.telegramMessageId !== null
+    ) {
+      const messages = await client.getMessages("me", {
+        ids: [Number(currentUpload.telegramMessageId)],
+      });
+
+      const message = messages[0];
+
+      if (
+        !(message instanceof Api.Message) ||
+        !(message.media instanceof Api.MessageMediaDocument) ||
+        !(message.media.document instanceof Api.Document)
+      ) {
+        throw new Error("Previously uploaded Telegram document is unavailable");
+      }
+
+      const document = message.media.document;
+
+      return {
+        tg: {
+          chatId: "me",
+          messageId: message.id,
+          documentId: document.id.toString(),
+          accessHash: document.accessHash.toString(),
+          dcId: document.dcId,
+        },
+      };
+    }
+
+    // Recover a Telegram message if a previous finalization attempt
+    // succeeded remotely but failed before its message ID was persisted.
+    if (currentUpload.status === "FINALIZING") {
+      for await (const message of client.iterMessages("me", {
+        filter: new Api.InputMessagesFilterDocument(),
+        limit: 100,
+      })) {
+        if (
+          !(message instanceof Api.Message) ||
+          !(message.media instanceof Api.MessageMediaDocument) ||
+          !(message.media.document instanceof Api.Document)
+        ) {
+          continue;
+        }
+
+        const document = message.media.document;
+
+        const filenameMatches = document.attributes.some(
+          (attribute) =>
+            attribute instanceof Api.DocumentAttributeFilename &&
+            attribute.fileName === currentUpload.fileName,
+        );
+
+        if (!filenameMatches) continue;
+
+        await prisma.telegramUpload.update({
+          where: { id: currentUpload.id },
+          data: {
+            status: "COMPLETED",
+            telegramMessageId: BigInt(message.id),
+          },
+        });
+
+        return {
+          tg: {
+            chatId: "me",
+            messageId: message.id,
+            documentId: document.id.toString(),
+            accessHash: document.accessHash.toString(),
+            dcId: document.dcId,
+          },
+        };
+      }
+    }
+
+    // Mark the upload as finalizing before contacting Telegram.
+    await prisma.telegramUpload.update({
+      where: { id: currentUpload.id },
+      data: { status: "FINALIZING" },
+    });
 
     const uploadedFile = input.isBig
       ? new Api.InputFileBig({
@@ -382,9 +542,8 @@ export async function finalizeTelegramFileUpload(
           md5Checksum: "",
         });
 
-    const randomId = bigInt(randomBytes(8).toString("hex"), 16).and(
-      bigInt("9223372036854775807")
-    );
+    // Reuse the persisted randomId on every retry.
+    const randomId = bigInt(currentUpload.randomId);
 
     const updates = await client.invoke(
       new Api.messages.SendMedia({
@@ -401,12 +560,11 @@ export async function finalizeTelegramFileUpload(
         }),
         message: "",
         randomId,
-      })
+      }),
     );
 
     const list =
-      updates instanceof Api.Updates ||
-      updates instanceof Api.UpdatesCombined
+      updates instanceof Api.Updates || updates instanceof Api.UpdatesCombined
         ? updates.updates
         : [];
 
@@ -417,32 +575,103 @@ export async function finalizeTelegramFileUpload(
         update.message instanceof Api.Message
       ) {
         const media = update.message.media;
+
         const document =
           media instanceof Api.MessageMediaDocument &&
           media.document instanceof Api.Document
             ? media.document
             : undefined;
 
+        if (!document) continue;
+
+        // Persist the Telegram message reference.
+        await prisma.telegramUpload.update({
+          where: { id: currentUpload.id },
+          data: {
+            status: "COMPLETED",
+            telegramMessageId: BigInt(update.message.id),
+          },
+        });
+
         return {
           tg: {
             chatId: "me",
             messageId: update.message.id,
-            documentId: document?.id.toString(),
-            accessHash: document?.accessHash.toString(),
-            dcId: document?.dcId,
+            documentId: document.id.toString(),
+            accessHash: document.accessHash.toString(),
+            dcId: document.dcId,
           },
         };
       }
     }
 
     throw new Error(
-      "Upload finished but Telegram did not return the new message."
+      "Upload finished but Telegram did not return the new message.",
     );
   });
 }
 
+/**
+ * Permanently delete messages from the user's Telegram Saved Messages.
+ * IDs are processed in batches to respect Telegram's API limits.
+ */
+export async function deleteTelegramMessages(
+  userId: string,
+  messageIds: number[],
+): Promise<void> {
+  const ids = [...new Set(messageIds)];
+
+  if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+    throw new Error("Invalid Telegram message IDs");
+  }
+
+  for (let i = 0; i < ids.length; i += 100) {
+    const batch = ids.slice(i, i + 100);
+
+    await runTelegramOperation(userId, async (client) => {
+      await client.invoke(
+        new Api.messages.DeleteMessages({
+          id: batch,
+          revoke: true,
+        }),
+      );
+    });
+  }
+}
+
+/**
+ * Return Telegram message IDs that are missing or no longer contain documents.
+ */
+export async function findMissingTelegramMessages(
+  userId: string,
+  messageIds: number[],
+): Promise<number[]> {
+  const missing: number[] = [];
+
+  for (let i = 0; i < messageIds.length; i += 100) {
+    const batch = messageIds.slice(i, i + 100);
+
+    const messages = await runTelegramOperation(userId, async (client) =>
+      client.getMessages("me", { ids: batch }),
+    );
+
+    batch.forEach((id, index) => {
+      const message = messages[index];
+
+      if (
+        !(message instanceof Api.Message) ||
+        !(message.media instanceof Api.MessageMediaDocument)
+      ) {
+        missing.push(id);
+      }
+    });
+  }
+
+  return missing;
+}
+
 async function getOrRestoreTelegramClient(
-  userId: string
+  userId: string,
 ): Promise<TelegramClient> {
   let client = activeClients.get(userId);
 
@@ -484,9 +713,7 @@ async function getOrRestoreTelegramClient(
 }
 
 async function findFileKeyMessage(client: TelegramClient) {
-  const isFileKeyMessage = (
-    message: Api.Message
-  ): boolean =>
+  const isFileKeyMessage = (message: Api.Message): boolean =>
     message.message.startsWith(FILE_KEY_PREFIX);
 
   const pinnedMessages = await client.getMessages("me", {
@@ -525,7 +752,7 @@ export async function getTelegramFileKey(userId: string) {
 // Create or update the password-encrypted file-key record.
 export async function saveTelegramFileKey(
   userId: string,
-  encryptedRecord: string
+  encryptedRecord: string,
 ) {
   return withUserLock(userId, async () => {
     if (
@@ -558,9 +785,7 @@ export async function saveTelegramFileKey(
       parseMode: undefined,
     });
 
-    await client
-      .pinMessage("me", message, { notify: false })
-      .catch(() => {});
+    await client.pinMessage("me", message, { notify: false }).catch(() => {});
 
     return { saved: true, updated: false };
   });
@@ -594,9 +819,7 @@ export async function disconnectTelegramAccount(userId: string) {
         const savedSession = await getTelegramSession(userId);
 
         if (savedSession) {
-          client = createTelegramClient(
-            savedSession.sessionString
-          );
+          client = createTelegramClient(savedSession.sessionString);
 
           await client.connect();
         }
@@ -667,9 +890,7 @@ export async function reconnectTelegramClient(userId: string) {
       };
     }
 
-    const client = createTelegramClient(
-      savedSession.sessionString
-    );
+    const client = createTelegramClient(savedSession.sessionString);
 
     try {
       await client.connect();
@@ -714,7 +935,7 @@ export async function shutdownTelegramClients() {
   clearInterval(cleanupTimer);
 
   const pendingClients = Array.from(pendingLogins.values()).map(
-    (login) => login.client
+    (login) => login.client,
   );
 
   const connectedClients = Array.from(activeClients.values());
@@ -722,15 +943,10 @@ export async function shutdownTelegramClients() {
   pendingLogins.clear();
   activeClients.clear();
 
-  const clients = new Set([
-    ...pendingClients,
-    ...connectedClients,
-  ]);
+  const clients = new Set([...pendingClients, ...connectedClients]);
 
   await Promise.all(
-    Array.from(clients).map((client) =>
-      client.disconnect().catch(() => {})
-    )
+    Array.from(clients).map((client) => client.disconnect().catch(() => {})),
   );
 }
 
@@ -739,6 +955,42 @@ export async function shutdownTelegramClients() {
  * Telegram operations remain serialized until the complete stream finishes.
  * Only encrypted file bytes are returned to the caller.
  */
+/**
+ * Download a Telegram-generated document thumbnail.
+ * This is only for unencrypted files; encrypted thumbnails are embedded
+ * in the first encrypted file chunk and must be decrypted in the browser.
+ */
+export async function downloadTelegramThumbnail(
+  userId: string,
+  messageId: number,
+): Promise<Buffer | null> {
+  return runTelegramOperation(userId, async (client) => {
+    const messages = await client.getMessages("me", { ids: [messageId] });
+    const message = messages[0];
+
+    if (
+      !(message instanceof Api.Message) ||
+      !(message.media instanceof Api.MessageMediaDocument) ||
+      !(message.media.document instanceof Api.Document)
+    ) {
+      throw new Error("Telegram document not found");
+    }
+
+    const sizes = (message.media.document.thumbs ?? []).filter(
+      (thumb) =>
+        thumb instanceof Api.PhotoSize || thumb instanceof Api.PhotoCachedSize,
+    );
+
+    if (!sizes.length) return null;
+
+    const bytes = await client.downloadMedia(message, {
+      thumb: sizes[sizes.length - 1],
+    });
+
+    return Buffer.isBuffer(bytes) ? bytes : null;
+  });
+}
+
 export function streamTelegramFile(
   userId: string,
   messageId: number,

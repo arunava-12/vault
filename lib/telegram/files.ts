@@ -1,21 +1,10 @@
 import type { FileEntry } from "@/types";
-import { apiDownload } from "@/lib/api/client";
-import { getClient } from "./client";
-import { getTelegram } from "./loader";
+import { apiDownload, apiRequest } from "@/lib/api/client";
 import { TgError, toTgError } from "./errors";
 import { withRetry } from "./upload";
 import { decryptChunk, decryptStream, chunkCount, ENC_PART, parseHeader, requireFileKey } from "@/lib/crypto/file-crypto";
 
 const CHUNK = 512 * 1024;
-
-type TgApi = Awaited<ReturnType<typeof getTelegram>>["Api"];
-
-/** Fetch the message fresh (this also refreshes the expiring file_reference). */
-async function fetchMessage(Api: TgApi, f: FileEntry) {
-  const [msg] = await getClient().getMessages(new Api.InputPeerSelf(), { ids: [f.tg.messageId] });
-  if (!(msg instanceof Api.Message) || !(msg.media instanceof Api.MessageMediaDocument)) throw new TgError("NOT_FOUND", `"${f.name}" no longer exists in your Saved Messages.`);
-  return msg;
-}
 
 export interface DownloadOpts {
   signal?: AbortSignal;
@@ -100,52 +89,107 @@ export async function downloadFile(
   }
 }
 
-/** The document's own Telegram thumbnail (ours from upload, or one Telegram generated), or null if it has none. */
+/** Retrieve a Telegram thumbnail through the Vault backend. */
 export async function downloadThumb(f: FileEntry): Promise<Blob | null> {
-  const { Api } = await getTelegram();
-  const msg = await withRetry(() => fetchMessage(Api, f));
-  if (f.enc) {
-    // Encrypted files carry their thumbnail in chunk 0: fetch just that one part and decrypt it.
-    const key = requireFileKey();
-    let first: Uint8Array | undefined;
-    for await (const c of getClient().iterDownload({ file: msg.media, requestSize: ENC_PART, limit: 1, msgData: [new Api.InputPeerSelf(), msg.id] })) {
-      first = c as unknown as Uint8Array;
-      break;
+  try {
+    if (f.enc) {
+      // The encrypted thumbnail is embedded in the first encrypted file chunk.
+      const key = requireFileKey();
+
+      const response = await apiDownload(
+        `/telegram/download/${f.tg.messageId}`,
+      );
+
+      if (!response.body) return null;
+
+      const reader = response.body.getReader();
+      let first: Uint8Array | undefined;
+
+      try {
+        const result = await reader.read();
+        if (!result.done) first = result.value;
+      } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+
+      if (!first) return null;
+
+      const plain = await decryptChunk(
+        key,
+        f.enc.nonce,
+        0,
+        chunkCount(f.enc.headerLen + f.size),
+        first as Uint8Array<ArrayBuffer>,
+      );
+
+      const thumb = parseHeader(plain).thumb;
+
+      return thumb
+        ? new Blob([thumb as Uint8Array<ArrayBuffer>], { type: "image/jpeg" })
+        : null;
     }
-    if (!first) return null;
-    const plain = await decryptChunk(key, f.enc.nonce, 0, chunkCount(f.enc.headerLen + f.size), first as Uint8Array<ArrayBuffer>);
-    const thumb = parseHeader(plain).thumb;
-    return thumb ? new Blob([thumb as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }) : null;
+
+    const response = await apiDownload(
+      `/telegram/thumbnail/${f.tg.messageId}`,
+    );
+
+    return new Blob([await response.arrayBuffer()], {
+      type: "image/jpeg",
+    });
+  } catch (error) {
+    if (error instanceof Error && "status" in error &&
+        (error as { status?: number }).status === 404) {
+      return null;
+    }
+    throw toTgError(error);
   }
-  const doc = (msg.media as InstanceType<TgApi["MessageMediaDocument"]>).document;
-  // Real JPEG sizes only; "stripped"/"path" thumbs are tiny placeholders.
-  const sizes = doc instanceof Api.Document ? (doc.thumbs ?? []).filter((t) => t instanceof Api.PhotoSize || t instanceof Api.PhotoCachedSize) : [];
-  if (!sizes.length) return null;
-  const bytes = await withRetry(() => getClient().downloadMedia(msg, { thumb: sizes[sizes.length - 1] }));
-  return bytes && typeof bytes !== "string" ? new Blob([bytes as unknown as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }) : null;
 }
 
 /** Permanently delete the Telegram messages backing these files. */
 export async function deleteMessages(files: FileEntry[]) {
-  const { Api } = await getTelegram();
-  const ids = files.filter((f) => f.tg.chatId === "me").map((f) => f.tg.messageId);
-  for (let i = 0; i < ids.length; i += 100) {
-    await withRetry(() => getClient().invoke(new Api.messages.DeleteMessages({ id: ids.slice(i, i + 100), revoke: true })));
-  }
+  const ids = files
+    .filter((f) => f.tg.chatId === "me" && !f.missing)
+    .map((f) => f.tg.messageId);
+
+  if (!ids.length) return;
+
+  await withRetry(() =>
+    apiRequest<{ deleted: number }>("/telegram/files/delete", {
+      method: "POST",
+      body: JSON.stringify({ messageIds: ids }),
+    }),
+  );
 }
 
 /** Return the ids of files whose Telegram message is gone or no longer holds a document. */
-export async function findMissing(files: FileEntry[], onProgress?: (done: number, total: number) => void): Promise<Set<string>> {
-  const { Api } = await getTelegram();
+export async function findMissing(
+  files: FileEntry[],
+  onProgress?: (done: number, total: number) => void,
+): Promise<Set<string>> {
   const missing = new Set<string>();
-  for (let i = 0; i < files.length; i += 100) {
-    const batch = files.slice(i, i + 100);
-    const msgs = await withRetry(() => getClient().getMessages(new Api.InputPeerSelf(), { ids: batch.map((f) => f.tg.messageId) }));
-    batch.forEach((f, j) => {
-      const m = msgs[j];
-      if (!(m instanceof Api.Message) || !(m.media instanceof Api.MessageMediaDocument)) missing.add(f.id);
+  const eligible = files.filter((f) => f.tg.chatId === "me");
+
+  for (let i = 0; i < eligible.length; i += 100) {
+    const batch = eligible.slice(i, i + 100);
+
+    const result = await withRetry(() =>
+      apiRequest<{ missing: number[] }>("/telegram/files/verify", {
+        method: "POST",
+        body: JSON.stringify({
+          messageIds: batch.map((f) => f.tg.messageId),
+        }),
+      }),
+    );
+
+    const missingIds = new Set(result.missing);
+
+    batch.forEach((f) => {
+      if (missingIds.has(f.tg.messageId)) missing.add(f.id);
     });
-    onProgress?.(Math.min(i + 100, files.length), files.length);
+
+    onProgress?.(Math.min(i + 100, eligible.length), eligible.length);
   }
+
   return missing;
 }

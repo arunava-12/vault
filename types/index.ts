@@ -46,7 +46,15 @@ export interface SortPref {
   key: SortKey;
   dir: "asc" | "desc";
 }
-export type FileKind = "image" | "video" | "audio" | "pdf" | "text" | "archive" | "document" | "other";
+export type FileKind =
+  | "image"
+  | "video"
+  | "audio"
+  | "pdf"
+  | "text"
+  | "archive"
+  | "document"
+  | "other";
 
 export interface FsSettings {
   defaultView: ViewMode;
@@ -82,13 +90,14 @@ export interface VaultSecret {
   apiHash?: string;
 
   /** Account file-encryption key (base64, 32 bytes). */
-  fileKey?: string; 
+  fileKey?: string;
 }
 
 /** Persisted state for resuming an interrupted upload after a reload. */
 export interface UploadResumeRecord {
   key: string; // name|size|lastModified
   fileId: string; // int64 decimal string chosen for SaveBigFilePart
+  tgName?: string; // Stable random Telegram filename across retries
   partSize: number;
   totalParts: number;
   doneParts: number[];
