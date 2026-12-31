@@ -2,9 +2,14 @@ import type { FileEntry } from "@/types";
 import { apiDownload, apiRequest } from "@/lib/api/client";
 import { TgError, toTgError } from "./errors";
 import { withRetry } from "./upload";
-import { decryptChunk, decryptStream, chunkCount, ENC_PART, parseHeader, requireFileKey } from "@/lib/crypto/file-crypto";
+import {
+  decryptChunk,
+  decryptStream,
+  chunkCount,
+  parseHeader,
+  requireFileKey,
+} from "@/lib/crypto/file-crypto";
 
-const CHUNK = 512 * 1024;
 
 export interface DownloadOpts {
   signal?: AbortSignal;

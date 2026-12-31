@@ -17,17 +17,17 @@ export interface FileEntry {
   ext: string;
   mime: string;
   size: number;
-  createdAt: number; // upload time
+  createdAt: number;
   modifiedAt: number;
   parentId: ID | null;
   favorite: boolean;
   trashedAt: number | null;
   lastOpenedAt: number | null;
-  checksum?: string; // "sha256:<hex>"
+  checksum?: string;
   tg: TelegramRef;
   /** Set by "verify Telegram refs" when the message no longer exists. */
   missing?: boolean;
-  /** Present when the bytes on Telegram are encrypted (see lib/crypto/file-crypto.ts). */
+  /** Present when the bytes on Telegram are encrypted. */
   enc?: { v: 1; nonce: string; headerLen: number };
 }
 
@@ -42,10 +42,12 @@ export interface FolderEntry {
 
 export type ViewMode = "grid" | "list";
 export type SortKey = "name" | "modifiedAt" | "size" | "type";
+
 export interface SortPref {
   key: SortKey;
   dir: "asc" | "desc";
 }
+
 export type FileKind =
   | "image"
   | "video"
@@ -62,29 +64,26 @@ export interface FsSettings {
 }
 
 export interface AppSettings extends FsSettings {
-  autoLockMinutes: number; // 0 = never
+  autoLockMinutes: number;
 }
 
 export interface VaultRecord {
   v: 1;
   kdf: "PBKDF2-SHA256";
   iter: number;
-  salt: string; // base64, 16 bytes
-  iv: string; // base64, 12 bytes
-  ct: string; // base64 AES-256-GCM ciphertext+tag
+  salt: string;
+  iv: string;
+  ct: string;
   createdAt: number;
   updatedAt: number;
 }
 
-/** What lives inside the vault once decrypted. Never persisted in plaintext. */
+/** Decrypted contents of the local vault. Never persisted in plaintext. */
 /**
- * Decrypted contents of the local vault.
- *
  * Legacy records may contain Telegram credentials.
  * New records only contain the browser-side file encryption key.
  */
 export interface VaultSecret {
-  /** Legacy Telegram session. Retained for migration compatibility. */
   session?: string;
   apiId?: number;
   apiHash?: string;
@@ -95,9 +94,11 @@ export interface VaultSecret {
 
 /** Persisted state for resuming an interrupted upload after a reload. */
 export interface UploadResumeRecord {
-  key: string; // name|size|lastModified
-  fileId: string; // int64 decimal string chosen for SaveBigFilePart
-  tgName?: string; // Stable random Telegram filename across retries
+  key: string;
+  /** SHA-256 fingerprint of sampled file contents and file metadata. */
+  fingerprint?: string;
+  fileId: string;
+  tgName?: string;
   partSize: number;
   totalParts: number;
   doneParts: number[];
