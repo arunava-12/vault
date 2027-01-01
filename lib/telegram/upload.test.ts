@@ -151,4 +151,38 @@ describe("Telegram upload resume", () => {
     expect(apiRequest).toHaveBeenCalled();
     expect(mocks.records.size).toBe(0);
   });
+
+  it("stops scheduling upload parts after cancellation and preserves completed parts", async () => {
+    const file = createLargeFile(40);
+    const controller = new AbortController();
+    let requests = 0;
+
+    vi.mocked(apiRequestBinary).mockImplementation(async () => {
+      requests++;
+
+      // Simulate cancellation while the first batch is in flight.
+      if (requests === 1) {
+        controller.abort();
+      }
+
+      return { saved: true };
+    });
+
+    await expect(
+      uploadFile(file, null, { signal: controller.signal }),
+    ).rejects.toThrow("Cancelled.");
+
+    // At most the initial four parallel workers should have started requests.
+    expect(requests).toBeGreaterThan(0);
+    expect(requests).toBeLessThanOrEqual(4);
+
+    // The interrupted upload must retain its recovery checkpoint.
+    expect(mocks.records.size).toBe(1);
+
+    const checkpoint = [...mocks.records.values()][0];
+
+    // Successfully completed in-flight parts must remain recorded.
+    expect(checkpoint?.doneParts.length).toBeGreaterThan(0);
+    expect(checkpoint?.doneParts.length).toBeLessThanOrEqual(4);
+  });
 });

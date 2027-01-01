@@ -44,6 +44,9 @@ interface UiStore {
 const DEFAULT_VIEW: ViewMode = "grid";
 const DEFAULT_SORT: SortPref = { key: "name", dir: "asc" };
 
+// Invalidates preference loads started before an account switch.
+let prefsGeneration = 0;
+
 export const useUi = create<UiStore>((set) => ({
   view: DEFAULT_VIEW,
   sort: DEFAULT_SORT,
@@ -55,7 +58,10 @@ export const useUi = create<UiStore>((set) => ({
   dialog: { kind: "none" },
 
   async loadPrefs() {
+    const generation = prefsGeneration;
     const settings = await getSettings();
+
+    if (generation !== prefsGeneration) return;
 
     set({
       view: settings.defaultView,
@@ -64,6 +70,8 @@ export const useUi = create<UiStore>((set) => ({
   },
 
   resetForAccountSwitch() {
+    prefsGeneration++;
+
     set({
       view: DEFAULT_VIEW,
       sort: DEFAULT_SORT,

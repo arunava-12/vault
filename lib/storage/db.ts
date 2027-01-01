@@ -49,14 +49,10 @@ export let db = new DatDB("vault-anonymous");
  * Switch IndexedDB to the database belonging to the authenticated Vault user.
  * Passing null switches to isolated unauthenticated storage.
  */
-export async function switchUserDatabase(
-  userId: string | null,
-): Promise<void> {
+export async function switchUserDatabase(userId: string | null): Promise<void> {
   if (activeUserId === userId) return;
 
-  const databaseName = userId
-    ? `vault-user-${userId}`
-    : "vault-anonymous";
+  const databaseName = userId ? `vault-user-${userId}` : "vault-anonymous";
 
   db.close();
   db = new DatDB(databaseName);
@@ -69,17 +65,18 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoLockMinutes: 0,
 };
 
-export async function getSettings(): Promise<AppSettings> {
-  const row = await db.settings.get("app");
+export async function getSettings(database: DatDB = db): Promise<AppSettings> {
+  const row = await database.settings.get("app");
   return { ...DEFAULT_SETTINGS, ...row?.value };
 }
 
 export async function saveSettings(
   patch: Partial<AppSettings>,
+  database: DatDB = db,
 ): Promise<void> {
-  const cur = await getSettings();
+  const cur = await getSettings(database);
 
-  await db.settings.put({
+  await database.settings.put({
     key: "app",
     value: { ...cur, ...patch },
   });

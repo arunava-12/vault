@@ -108,28 +108,60 @@ const resumeKey = (file: File, parentId: ID | null, fingerprint: string) =>
   `${file.name}|${file.size}|${file.lastModified}|${parentId ?? "root"}|${fingerprint}`;
 
 const sleep = (ms: number, signal?: AbortSignal) =>
-  new Promise<void>((res, rej) => {
-    const t = setTimeout(res, ms);
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new TgError("CANCELLED", "Cancelled."));
+      return;
+    }
 
-    signal?.addEventListener(
-      "abort",
-      () => (clearTimeout(t), rej(new TgError("CANCELLED", "Cancelled."))),
-      { once: true },
-    );
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+      clearTimeout(timer);
+    };
+
+    const onAbort = () => {
+      cleanup();
+      reject(new TgError("CANCELLED", "Cancelled."));
+    };
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 
-const waitOnline = (signal?: AbortSignal) =>
-  typeof navigator === "undefined" || navigator.onLine
-    ? Promise.resolve()
-    : new Promise<void>((res, rej) => {
-        window.addEventListener("online", () => res(), { once: true });
+const waitOnline = (signal?: AbortSignal) => {
+  if (typeof navigator === "undefined" || navigator.onLine) {
+    return Promise.resolve();
+  }
 
-        signal?.addEventListener(
-          "abort",
-          () => rej(new TgError("CANCELLED", "Cancelled.")),
-          { once: true },
-        );
-      });
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new TgError("CANCELLED", "Cancelled."));
+      return;
+    }
+
+    const cleanup = () => {
+      window.removeEventListener("online", onOnline);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const onOnline = () => {
+      cleanup();
+      resolve();
+    };
+
+    const onAbort = () => {
+      cleanup();
+      reject(new TgError("CANCELLED", "Cancelled."));
+    };
+
+    window.addEventListener("online", onOnline, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+};
 
 /** Run `fn` with retries for network errors and rate limits (exponential backoff, honours FLOOD_WAIT). */
 export async function withRetry<T>(
@@ -273,27 +305,34 @@ export async function uploadFile(
     report();
 
     let lastPersist = 0;
+    let persistQueue: Promise<void> = Promise.resolve();
 
-    const persist = async (force = false) => {
-      if (!isBig || (!force && Date.now() - lastPersist < 1000)) {
-        return;
-      }
+    const persist = (force = false): Promise<void> => {
+      persistQueue = persistQueue
+        .catch(() => undefined)
+        .then(async () => {
+          if (!isBig || (!force && Date.now() - lastPersist < 1000)) {
+            return;
+          }
 
-      lastPersist = Date.now();
+          lastPersist = Date.now();
 
-      await uploadDb.uploads.put({
-        key,
-        fingerprint,
-        fileId: fileId.toString(),
-        tgName,
-        partSize: PART_SIZE,
-        totalParts,
-        doneParts: [...done],
-        parentId,
-        updatedAt: Date.now(),
-        nonce,
-        header,
-      });
+          await uploadDb.uploads.put({
+            key,
+            fingerprint,
+            fileId: fileId.toString(),
+            tgName,
+            partSize: PART_SIZE,
+            totalParts,
+            doneParts: [...done],
+            parentId,
+            updatedAt: Date.now(),
+            nonce,
+            header,
+          });
+        });
+
+      return persistQueue;
     };
 
     // Persist upload identity before sending the first chunk.

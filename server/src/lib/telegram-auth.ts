@@ -612,8 +612,8 @@ export async function finalizeTelegramFileUpload(
 }
 
 /**
- * Permanently delete messages from the user's Telegram Saved Messages.
- * IDs are processed in batches to respect Telegram's API limits.
+ * Permanently delete Vault-managed messages from the user's Telegram Saved Messages.
+ * Only completed uploads owned by the authenticated user may be deleted.
  */
 export async function deleteTelegramMessages(
   userId: string,
@@ -625,6 +625,36 @@ export async function deleteTelegramMessages(
     throw new Error("Invalid Telegram message IDs");
   }
 
+  if (ids.length === 0) return;
+
+  // Verify ownership before performing any destructive Telegram operation.
+  const ownedUploads = await prisma.telegramUpload.findMany({
+    where: {
+      userId,
+      status: "COMPLETED",
+      telegramMessageId: {
+        in: ids.map((id) => BigInt(id)),
+      },
+    },
+    select: {
+      telegramMessageId: true,
+    },
+  });
+
+  const ownedIds = new Set(
+    ownedUploads
+      .map((upload) => upload.telegramMessageId)
+      .filter((id): id is bigint => id !== null)
+      .map((id) => id.toString()),
+  );
+
+  const unauthorizedIds = ids.filter((id) => !ownedIds.has(id.toString()));
+
+  if (unauthorizedIds.length > 0) {
+    throw new Error("One or more Telegram messages are not owned by this user");
+  }
+
+  // Only delete after the entire batch has passed ownership verification.
   for (let i = 0; i < ids.length; i += 100) {
     const batch = ids.slice(i, i + 100);
 
