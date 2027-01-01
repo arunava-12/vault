@@ -68,7 +68,9 @@ export function FileBrowser({ scope, folderId = null }: { scope: Scope; folderId
       select(isSel(entry.ref) ? selection.filter((s) => !sameRef(s, entry.ref)) : [...selection, entry.ref], entry.ref);
     } else {
       select([entry.ref], entry.ref);
-      if (entry.file && previewId) setPreview(entry.file.id);
+      // A normal click on a file opens its preview immediately. Modifier-clicks
+      // remain available for multi-selection, and folders still open on double-click.
+      if (entry.file && !trashed) actions.open(entry.ref);
     }
   };
 
