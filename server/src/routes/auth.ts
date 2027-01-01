@@ -87,7 +87,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
           .setCookie(SESSION_COOKIE, token, {
             httpOnly: true,
             secure: process.env.NODE_ENV === "production",
-            sameSite: "lax",
+            sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
             path: "/",
             maxAge: SESSION_DURATION_MS / 1000,
           })
@@ -165,7 +165,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
           .setCookie(SESSION_COOKIE, token, {
             httpOnly: true,
             secure: process.env.NODE_ENV === "production",
-            sameSite: "lax",
+            sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
             path: "/",
             maxAge: Math.floor((expiresAt.getTime() - Date.now()) / 1000),
           })
