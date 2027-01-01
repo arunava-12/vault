@@ -127,4 +127,185 @@ describe("Authentication lifecycle", () => {
     expect(mocks.switchUserDatabase).toHaveBeenCalledOnce();
     expect(mocks.switchUserDatabase).toHaveBeenCalledWith("user-new");
   });
+
+  it("preserves the current user when login fails", async () => {
+    const user = {
+      id: "user-existing",
+      email: "existing@example.com",
+      name: "Existing User",
+      createdAt: "2027-01-01T00:00:00.000Z",
+    };
+
+    useAuth.setState({
+      user,
+      loading: false,
+      initialized: true,
+    });
+
+    mocks.apiRequest.mockRejectedValueOnce(
+      new Error("Invalid credentials"),
+    );
+
+    await expect(
+      useAuth.getState().login("wrong@example.com", "wrong-password"),
+    ).rejects.toThrow("Invalid credentials");
+
+    expect(useAuth.getState().user).toEqual(user);
+    expect(mocks.switchUserDatabase).not.toHaveBeenCalled();
+  });
+
+  it("does not switch databases when registration fails", async () => {
+    mocks.apiRequest.mockRejectedValueOnce(
+      new Error("Email already registered"),
+    );
+
+    await expect(
+      useAuth.getState().register(
+        "existing@example.com",
+        "test-password",
+      ),
+    ).rejects.toThrow("Email already registered");
+
+    expect(mocks.switchUserDatabase).not.toHaveBeenCalled();
+    expect(mocks.resetSession).not.toHaveBeenCalled();
+  });
+
+  it("recovers when login succeeds but database switching fails", async () => {
+    const previousUser = {
+      id: "user-existing",
+      email: "existing@example.com",
+      name: "Existing User",
+      createdAt: "2027-01-01T00:00:00.000Z",
+    };
+
+    const newUser = {
+      id: "user-new",
+      email: "new@example.com",
+      name: "New User",
+      createdAt: "2027-01-01T00:00:00.000Z",
+    };
+
+    const switchError = new Error("Database switch failed");
+
+    useAuth.setState({
+      user: previousUser,
+      loading: false,
+      initialized: true,
+    });
+
+    mocks.apiRequest.mockImplementation((path: string) => {
+      if (path === "/auth/login") {
+        return Promise.resolve({ user: newUser });
+      }
+
+      if (path === "/auth/logout") {
+        return Promise.resolve({ message: "Logged out" });
+      }
+
+      throw new Error(`Unexpected API request: ${path}`);
+    });
+
+    mocks.switchUserDatabase.mockImplementation((userId: string | null) => {
+      if (userId === "user-new") {
+        return Promise.reject(switchError);
+      }
+
+      return Promise.resolve();
+    });
+
+    await expect(
+      useAuth.getState().login("new@example.com", "test-password"),
+    ).rejects.toThrow("Database switch failed");
+
+    expect(mocks.switchUserDatabase).toHaveBeenNthCalledWith(1, "user-new");
+    expect(mocks.switchUserDatabase).toHaveBeenNthCalledWith(2, null);
+    expect(mocks.resetSession).toHaveBeenCalledTimes(2);
+    expect(mocks.resetUi).toHaveBeenCalledTimes(2);
+    expect(mocks.cancelAll).toHaveBeenCalled();
+    expect(mocks.apiRequest).toHaveBeenCalledWith(
+      "/auth/logout",
+      { method: "POST" },
+    );
+    expect(useAuth.getState().user).toBeNull();
+  });
+
+  it("recovers when registration succeeds but database switching fails", async () => {
+    const newUser = {
+      id: "user-registered",
+      email: "registered@example.com",
+      name: "Registered User",
+      createdAt: "2027-01-01T00:00:00.000Z",
+    };
+
+    const switchError = new Error("Database switch failed");
+
+    mocks.apiRequest.mockImplementation((path: string) => {
+      if (path === "/auth/register") {
+        return Promise.resolve({ user: newUser });
+      }
+
+      if (path === "/auth/logout") {
+        return Promise.resolve({ message: "Logged out" });
+      }
+
+      throw new Error(`Unexpected API request: ${path}`);
+    });
+
+    mocks.switchUserDatabase.mockImplementation((userId: string | null) => {
+      if (userId === "user-registered") {
+        return Promise.reject(switchError);
+      }
+
+      return Promise.resolve();
+    });
+
+    await expect(
+      useAuth.getState().register(
+        "registered@example.com",
+        "test-password",
+        "Registered User",
+      ),
+    ).rejects.toThrow("Database switch failed");
+
+    expect(mocks.switchUserDatabase).toHaveBeenNthCalledWith(
+      1,
+      "user-registered",
+    );
+    expect(mocks.switchUserDatabase).toHaveBeenNthCalledWith(2, null);
+    expect(mocks.resetSession).toHaveBeenCalledTimes(2);
+    expect(mocks.resetUi).toHaveBeenCalledTimes(2);
+    expect(mocks.cancelAll).toHaveBeenCalled();
+    expect(mocks.apiRequest).toHaveBeenCalledWith(
+      "/auth/logout",
+      { method: "POST" },
+    );
+    expect(useAuth.getState().user).toBeNull();
+  });
+
+  it("clears local authentication when the logout API fails", async () => {
+    const user = {
+      id: "user-existing",
+      email: "existing@example.com",
+      name: "Existing User",
+      createdAt: "2027-01-01T00:00:00.000Z",
+    };
+
+    useAuth.setState({
+      user,
+      loading: false,
+      initialized: true,
+    });
+
+    mocks.apiRequest.mockRejectedValueOnce(new Error("Network unavailable"));
+
+    await expect(useAuth.getState().logout()).rejects.toThrow(
+      "Network unavailable",
+    );
+
+    expect(mocks.cancelAll).toHaveBeenCalled();
+    expect(mocks.resetSession).toHaveBeenCalled();
+    expect(mocks.resetUi).toHaveBeenCalled();
+    expect(mocks.switchUserDatabase).toHaveBeenCalledWith(null);
+    expect(useAuth.getState().user).toBeNull();
+  });
 });

@@ -139,10 +139,15 @@ export const useSession = create<SessionStore>((set, get) => {
     }
   }
 
-  async function applyFileKey(secret: VaultSecret | null) {
+  async function applyFileKey(
+    secret: VaultSecret | null,
+    generation: number = sessionGeneration,
+  ) {
     const fileKey = secret?.fileKey
       ? await importFileKey(secret.fileKey)
       : null;
+
+    if (generation !== sessionGeneration) return;
 
     setFileKey(fileKey);
   }
@@ -151,6 +156,7 @@ export const useSession = create<SessionStore>((set, get) => {
     password: string,
     generation: number = sessionGeneration,
   ) {
+    const database = db;
     const { secret: currentSecret, key } = get();
 
     if (
@@ -172,7 +178,7 @@ export const useSession = create<SessionStore>((set, get) => {
         fileKey,
       };
 
-      const record = await readVault();
+      const record = await readVault(database);
 
       if (generation !== sessionGeneration) return;
 
@@ -185,14 +191,16 @@ export const useSession = create<SessionStore>((set, get) => {
 
         if (generation !== sessionGeneration) return;
 
-        await writeVault(updatedRecord);
+        await writeVault(updatedRecord, database);
       }
 
       if (generation !== sessionGeneration) return;
 
-      set({ secret });
+      await applyFileKey(secret, generation);
 
-      await applyFileKey(secret);
+      if (generation !== sessionGeneration) return;
+
+      set({ secret });
     } catch (error) {
       if (generation !== sessionGeneration) return;
 
@@ -237,9 +245,10 @@ export const useSession = create<SessionStore>((set, get) => {
 
     init() {
       const generation = sessionGeneration;
+      const database = db;
 
       return (initOnce ??= (async () => {
-        const record = await readVault();
+        const record = await readVault(database);
 
         if (generation !== sessionGeneration) return;
 
@@ -249,7 +258,7 @@ export const useSession = create<SessionStore>((set, get) => {
         }
 
         const rememberedKey = (
-          await db.vault.get(REMEMBER_KEY)
+          await database.vault.get(REMEMBER_KEY)
         )?.value as RememberedKey | undefined;
 
         if (generation !== sessionGeneration) return;
@@ -272,8 +281,8 @@ export const useSession = create<SessionStore>((set, get) => {
               );
             }
 
-            await remember(rememberedKey.key);
-            await applyFileKey(secret);
+            await remember(rememberedKey.key, database);
+            await applyFileKey(secret, generation);
 
             if (generation !== sessionGeneration) return;
 
@@ -292,7 +301,7 @@ export const useSession = create<SessionStore>((set, get) => {
         }
 
         if (rememberedKey) {
-          await forgetKey();
+          await forgetKey(database);
         }
 
         if (generation === sessionGeneration) {
@@ -303,7 +312,8 @@ export const useSession = create<SessionStore>((set, get) => {
 
     async unlock(password) {
       const generation = sessionGeneration;
-      const record = await readVault();
+      const database = db;
+      const record = await readVault(database);
 
       if (generation !== sessionGeneration) return;
 
@@ -319,8 +329,11 @@ export const useSession = create<SessionStore>((set, get) => {
 
       if (generation !== sessionGeneration) return;
 
-      await remember(key);
-      await applyFileKey(secret);
+      await remember(key, database);
+
+      if (generation !== sessionGeneration) return;
+
+      await applyFileKey(secret, generation);
 
       if (generation !== sessionGeneration) return;
 
@@ -371,6 +384,7 @@ export const useSession = create<SessionStore>((set, get) => {
 
     async saveLogin(password) {
       const generation = sessionGeneration;
+      const database = db;
 
       // The backend must already have completed Telegram authentication.
       const result = await connect(generation);
@@ -383,7 +397,7 @@ export const useSession = create<SessionStore>((set, get) => {
         );
       }
 
-      const existing = await readVault();
+      const existing = await readVault(database);
 
       if (generation !== sessionGeneration) return;
 
@@ -407,7 +421,7 @@ export const useSession = create<SessionStore>((set, get) => {
 
         if (generation !== sessionGeneration) return;
 
-        await writeVault(updatedRecord);
+        await writeVault(updatedRecord, database);
       } else {
         if (!password) {
           throw new Error(
@@ -444,15 +458,20 @@ export const useSession = create<SessionStore>((set, get) => {
 
         if (generation !== sessionGeneration) return;
 
-        await writeVault(vault.record);
-        await remember(vault.key);
+        await writeVault(vault.record, database);
+
+        if (generation !== sessionGeneration) return;
+
+        await remember(vault.key, database);
+
+        if (generation !== sessionGeneration) return;
 
         set({ key: vault.key });
       }
 
       if (generation !== sessionGeneration) return;
 
-      await applyFileKey(secret);
+      await applyFileKey(secret, generation);
 
       if (generation !== sessionGeneration) return;
 
@@ -468,7 +487,9 @@ export const useSession = create<SessionStore>((set, get) => {
 
     async changePassword(oldPw, newPw) {
       const generation = sessionGeneration;
-      const record = await readVault();
+      const database = db;
+
+      const record = await readVault(database);
 
       if (generation !== sessionGeneration) return;
 
@@ -499,8 +520,11 @@ export const useSession = create<SessionStore>((set, get) => {
         if (generation !== sessionGeneration) return;
       }
 
-      await writeVault(vault.record);
-      await remember(vault.key);
+      await writeVault(vault.record, database);
+
+      if (generation !== sessionGeneration) return;
+
+      await remember(vault.key, database);
 
       if (generation !== sessionGeneration) return;
 
