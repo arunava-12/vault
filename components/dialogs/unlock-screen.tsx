@@ -10,7 +10,7 @@ import { useSession } from "@/stores/session-store";
 import { VaultError } from "@/lib/vault/vault";
 import { easeOut, fadeUp } from "@/lib/motion";
 
-export function UnlockScreen() {
+export function UnlockScreen({ onBack }: { onBack?: () => void }) {
   const unlock = useSession((s) => s.unlock);
   const forget = useSession((s) => s.forget);
   const [pw, setPw] = useState("");
@@ -46,6 +46,13 @@ export function UnlockScreen() {
           <h1 className="text-xl font-semibold tracking-tight">Unlock vault</h1>
           <p className="text-sm text-muted-foreground">Your Telegram session is encrypted on this device. Enter your vault password to unlock it.</p>
         </motion.div>
+        {onBack && (
+          <motion.div variants={fadeUp} className="mb-4 text-center">
+            <Button type="button" variant="ghost" size="sm" onClick={onBack}>
+              Back to Landing Page
+            </Button>
+          </motion.div>
+        )}
         <motion.div variants={fadeUp}>
           <form ref={form} onSubmit={submit} className="space-y-3 rounded-2xl border bg-card/80 p-5 shadow-pop backdrop-blur-xl">
             <div className="space-y-1.5">

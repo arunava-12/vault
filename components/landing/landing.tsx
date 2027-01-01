@@ -5,6 +5,7 @@ import { Logo } from "@/components/logo";
 import { Button } from "@/components/ui/button";
 import { DialogHost } from "@/components/dialogs/dialog-host";
 import { useUi } from "@/stores/ui-store";
+import { useAuth } from "@/stores/auth-store";
 import { easeOut, fadeUp } from "@/lib/motion";
 import { AppPreview } from "./app-preview";
 
@@ -34,9 +35,14 @@ const FAQ = [
 
 const section = { initial: "hidden", whileInView: "show", viewport: { once: true, margin: "-80px" }, variants: { show: { transition: { staggerChildren: 0.07 } } } } as const;
 
-export function Landing() {
+export function Landing({ onLogin, onUnlock }: { onLogin: () => void; onUnlock?: () => void }) {
   const open = useUi((s) => s.open);
-  const connect = () => open({ kind: "connect" });
+  const authUser = useAuth((s) => s.user);
+  const actionLabel = authUser ? "Connect Telegram" : "Login";
+  const connect = () => {
+    if (authUser) open({ kind: "connect" });
+    else onLogin();
+  };
 
   return (
     <div className="h-full overflow-y-auto scroll-smooth bg-background">
@@ -49,7 +55,7 @@ export function Landing() {
             <a href="#privacy" className="transition-colors hover:text-foreground">Privacy</a>
             <a href="#faq" className="transition-colors hover:text-foreground">FAQ</a>
           </div>
-          <Button size="sm" className="ml-auto" onClick={connect}>Connect Telegram <ArrowRight /></Button>
+          <Button size="sm" className="ml-auto" onClick={connect}>{actionLabel} <ArrowRight /></Button>
         </nav>
       </header>
 
@@ -70,7 +76,12 @@ export function Landing() {
               Vault brings your files together in one organized space, powered by your personal Telegram storage.
             </motion.p>
             <motion.div variants={fadeUp} className="mt-8 flex flex-wrap justify-center gap-3">
-              <Button size="lg" onClick={connect}>Connect Telegram <ArrowRight /></Button>
+              <Button size="lg" onClick={connect}>{actionLabel} <ArrowRight /></Button>
+              {authUser && onUnlock && (
+                <Button size="lg" variant="outline" onClick={onUnlock}>
+                  <Lock /> Unlock Existing Vault
+                </Button>
+              )}
               <Button size="lg" variant="outline" asChild><a href="#how">How it works</a></Button>
             </motion.div>
             <motion.div initial={{ opacity: 0, y: 40, scale: 0.97 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ duration: 0.8, delay: 0.25, ease: easeOut }} className="relative mx-auto mt-16 max-w-5xl">
@@ -158,7 +169,7 @@ export function Landing() {
         <motion.section {...section} className="mx-auto max-w-6xl px-4 pt-10 pb-24 text-center md:px-6">
           <motion.h2 variants={fadeUp} className="text-3xl font-semibold tracking-tight md:text-5xl">Store everything. Keep it yours.</motion.h2>
           <motion.div variants={fadeUp} className="mt-8">
-            <Button size="lg" onClick={connect}>Connect Telegram <ArrowRight /></Button>
+            <Button size="lg" onClick={connect}>{actionLabel} <ArrowRight /></Button>
           </motion.div>
         </motion.section>
       </main>

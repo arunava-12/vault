@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Sidebar, MobileNav } from "@/components/sidebar/sidebar";
 import { StatusBar } from "@/components/files/status-bar";
@@ -18,6 +18,8 @@ import { useAutoLock } from "./use-auto-lock";
 import { AccountActions } from "@/components/auth/account-actions";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
+  const [showAuth, setShowAuth] = useState(false);
+  const [showUnlock, setShowUnlock] = useState(false);
   const authUser = useAuth((s) => s.user);
   const authLoading = useAuth((s) => s.loading);
   const initAuth = useAuth((s) => s.init);
@@ -59,13 +61,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     );
   }
 
-  if (!authUser) return <AuthScreen />;
+  if (!authUser) {
+    return showAuth
+      ? <AuthScreen
+          onBack={() => setShowAuth(false)}
+          onAuthenticated={() => setShowAuth(false)}
+        />
+      : <Landing onLogin={() => setShowAuth(true)} />;
+  }
 
   if (vault !== "unlocked") {
     return (
       <div key={authUser.id} className="flex h-full min-h-0 flex-col">
         <AccountActions />
-        {vault === "locked" ? <UnlockScreen /> : <Landing />}
+        {showUnlock && vault === "locked" ? (
+          <UnlockScreen onBack={() => setShowUnlock(false)} />
+        ) : (
+          <Landing
+            onLogin={() => setShowAuth(true)}
+            onUnlock={() => setShowUnlock(true)}
+          />
+        )}
       </div>
     );
   }

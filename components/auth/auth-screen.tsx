@@ -16,7 +16,13 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 
-export function AuthScreen() {
+export function AuthScreen({
+  onBack,
+  onAuthenticated,
+}: {
+  onBack?: () => void;
+  onAuthenticated?: () => void;
+}) {
   const login = useAuth((s) => s.login);
   const register = useAuth((s) => s.register);
 
@@ -39,6 +45,7 @@ export function AuthScreen() {
       } else {
         await login(email, password);
       }
+      onAuthenticated?.();
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 409) {
@@ -66,6 +73,11 @@ export function AuthScreen() {
   return (
     <main className="flex h-full min-h-0 items-center justify-center overflow-y-auto bg-background px-4 py-8">
       <div className="w-full max-w-md">
+        {onBack && (
+          <Button variant="ghost" size="sm" onClick={onBack} className="mb-4">
+            ← Back to Vault
+          </Button>
+        )}
         <div className="mb-8 flex items-center justify-center gap-2 text-xl font-semibold tracking-tight">
           <Logo />
           <span>vault</span>
