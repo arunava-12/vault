@@ -10,6 +10,7 @@ import { healthRoutes } from "./routes/health";
 import { authRoutes } from "./routes/auth";
 import { telegramRoutes } from "./routes/telegram";
 import { shutdownTelegramClients } from "./lib/telegram-auth";
+import { validateProductionConfig } from "./lib/config";
 
 dotenv.config({ path: resolve(__dirname, "../../.env") });
 
@@ -19,6 +20,8 @@ const app = Fastify({
 
 async function start() {
   try {
+    validateProductionConfig();
+
     await app.register(helmet);
     await app.register(cookie);
 
