@@ -28,6 +28,15 @@ async function start() {
       methods: ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"],
     });
 
+    const allowedOrigin = new URL(
+      process.env.FRONTEND_URL ?? "http://localhost:3000",
+    ).origin;
+
+    const { registerOriginProtection } = await import(
+      "./lib/origin-protection"
+    );
+    registerOriginProtection(app, allowedOrigin);
+
     // Attach an authenticated user to every request.
     app.decorateRequest("user", null);
 

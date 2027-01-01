@@ -54,6 +54,7 @@ describe("Authentication routes", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    mocks.hash.mockResolvedValue("dummy-hash");
 
     app = Fastify();
 
@@ -210,7 +211,10 @@ describe("Authentication routes", () => {
         "Invalid email or password",
       );
 
-      expect(mocks.verify).not.toHaveBeenCalled();
+      expect(mocks.verify).toHaveBeenCalledWith(
+        "dummy-hash",
+        "StrongPassword123",
+      );
       expect(mocks.createSession).not.toHaveBeenCalled();
     });
 

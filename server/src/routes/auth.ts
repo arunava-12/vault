@@ -25,6 +25,12 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     global: false,
   });
 
+  // Used to reduce login timing differences for unknown accounts.
+  const dummyPasswordHash = await argon2.hash(
+    randomBytes(32).toString("hex"),
+    { type: argon2.argon2id },
+  );
+
   // REGISTER
   app.post(
     "/auth/register",
@@ -99,7 +105,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
           });
         }
 
-        request.log.error(error);
+        request.log.error("Account registration failed");
         return reply.code(500).send({
           error: "Unable to create account",
         });
@@ -135,6 +141,8 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         });
 
         if (!user) {
+          await argon2.verify(dummyPasswordHash, parsed.data.password);
+
           return reply.code(401).send({
             error: "Invalid email or password",
           });
@@ -170,8 +178,8 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
               createdAt: user.createdAt,
             },
           });
-      } catch (error) {
-        request.log.error(error);
+      } catch {
+        request.log.error("Login failed");
         return reply.code(500).send({
           error: "Unable to log in",
         });
@@ -203,8 +211,8 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         .clearCookie(SESSION_COOKIE, { path: "/" })
         .code(200)
         .send({ message: "Logged out successfully" });
-    } catch (error) {
-      request.log.error(error);
+    } catch {
+      request.log.error("Logout failed");
       return reply.code(500).send({
         error: "Unable to log out",
       });

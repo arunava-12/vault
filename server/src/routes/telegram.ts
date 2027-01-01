@@ -257,7 +257,7 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
 
         return reply.code(200).send(result);
       } catch (error) {
-        request.log.error({ err: error }, "Telegram OTP verification failed");
+        request.log.error("Telegram OTP verification failed");
 
         if (error instanceof Error && error.message.includes("expired")) {
           return reply.code(410).send({
@@ -303,7 +303,7 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
 
         return reply.code(200).send(result);
       } catch (error) {
-        request.log.error({ err: error }, "Telegram 2FA verification failed");
+        request.log.error("Telegram 2FA verification failed");
 
         if (error instanceof Error && error.message.includes("expired")) {
           return reply.code(410).send({
