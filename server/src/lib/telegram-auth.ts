@@ -12,6 +12,10 @@ import { PassThrough } from "node:stream";
 import { once } from "node:events";
 import { prisma } from "../plugins/prisma";
 import { assertOwnedTelegramMessages } from "./telegram-ownership";
+import {
+  findMessageIdForRandomId,
+  retryRandomIdDuplicate,
+} from "./telegram-upload-updates";
 
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 1000;
@@ -479,51 +483,6 @@ export async function finalizeTelegramFileUpload(
       };
     }
 
-    // Recover a Telegram message if a previous finalization attempt
-    // succeeded remotely but failed before its message ID was persisted.
-    if (currentUpload.status === "FINALIZING") {
-      for await (const message of client.iterMessages("me", {
-        filter: new Api.InputMessagesFilterDocument(),
-        limit: 100,
-      })) {
-        if (
-          !(message instanceof Api.Message) ||
-          !(message.media instanceof Api.MessageMediaDocument) ||
-          !(message.media.document instanceof Api.Document)
-        ) {
-          continue;
-        }
-
-        const document = message.media.document;
-
-        const filenameMatches = document.attributes.some(
-          (attribute) =>
-            attribute instanceof Api.DocumentAttributeFilename &&
-            attribute.fileName === currentUpload.fileName,
-        );
-
-        if (!filenameMatches) continue;
-
-        await prisma.telegramUpload.update({
-          where: { id: currentUpload.id },
-          data: {
-            status: "COMPLETED",
-            telegramMessageId: BigInt(message.id),
-          },
-        });
-
-        return {
-          tg: {
-            chatId: "me",
-            messageId: message.id,
-            documentId: document.id.toString(),
-            accessHash: document.accessHash.toString(),
-            dcId: document.dcId,
-          },
-        };
-      }
-    }
-
     // Mark the upload as finalizing before contacting Telegram.
     await prisma.telegramUpload.update({
       where: { id: currentUpload.id },
@@ -546,22 +505,25 @@ export async function finalizeTelegramFileUpload(
     // Reuse the persisted randomId on every retry.
     const randomId = bigInt(currentUpload.randomId);
 
-    const updates = await client.invoke(
-      new Api.messages.SendMedia({
-        peer: new Api.InputPeerSelf(),
-        media: new Api.InputMediaUploadedDocument({
-          file: uploadedFile,
-          mimeType: "application/octet-stream",
-          attributes: [
-            new Api.DocumentAttributeFilename({
-              fileName: input.fileName,
-            }),
-          ],
-          forceFile: true,
+    // Reuse the persisted randomId for every bounded retry.
+    const updates = await retryRandomIdDuplicate(() =>
+      client.invoke(
+        new Api.messages.SendMedia({
+          peer: new Api.InputPeerSelf(),
+          media: new Api.InputMediaUploadedDocument({
+            file: uploadedFile,
+            mimeType: "application/octet-stream",
+            attributes: [
+              new Api.DocumentAttributeFilename({
+                fileName: input.fileName,
+              }),
+            ],
+            forceFile: true,
+          }),
+          message: "",
+          randomId,
         }),
-        message: "",
-        randomId,
-      }),
+      ),
     );
 
     const list =
@@ -569,46 +531,54 @@ export async function finalizeTelegramFileUpload(
         ? updates.updates
         : [];
 
-    for (const update of list) {
-      if (
-        (update instanceof Api.UpdateNewMessage ||
-          update instanceof Api.UpdateNewChannelMessage) &&
-        update.message instanceof Api.Message
-      ) {
-        const media = update.message.media;
+    // Telegram returns the message ID associated with our persisted randomId.
+    const messageId = findMessageIdForRandomId(
+      list,
+      currentUpload.randomId,
+    );
 
-        const document =
-          media instanceof Api.MessageMediaDocument &&
-          media.document instanceof Api.Document
-            ? media.document
-            : undefined;
-
-        if (!document) continue;
-
-        // Persist the Telegram message reference.
-        await prisma.telegramUpload.update({
-          where: { id: currentUpload.id },
-          data: {
-            status: "COMPLETED",
-            telegramMessageId: BigInt(update.message.id),
-          },
-        });
-
-        return {
-          tg: {
-            chatId: "me",
-            messageId: update.message.id,
-            documentId: document.id.toString(),
-            accessHash: document.accessHash.toString(),
-            dcId: document.dcId,
-          },
-        };
-      }
+    if (messageId === undefined) {
+      throw new Error(
+        "Upload finished but Telegram did not return a matching message ID.",
+      );
     }
 
-    throw new Error(
-      "Upload finished but Telegram did not return the new message.",
-    );
+    // Fetch and verify the exact message before marking the upload complete.
+    const messages = await client.getMessages("me", {
+      ids: [messageId],
+    });
+
+    const message = messages[0];
+
+    if (
+      !(message instanceof Api.Message) ||
+      !(message.media instanceof Api.MessageMediaDocument) ||
+      !(message.media.document instanceof Api.Document)
+    ) {
+      throw new Error(
+        "Telegram returned a message ID, but its document could not be verified.",
+      );
+    }
+
+    const document = message.media.document;
+
+    await prisma.telegramUpload.update({
+      where: { id: currentUpload.id },
+      data: {
+        status: "COMPLETED",
+        telegramMessageId: BigInt(message.id),
+      },
+    });
+
+    return {
+      tg: {
+        chatId: "me",
+        messageId: message.id,
+        documentId: document.id.toString(),
+        accessHash: document.accessHash.toString(),
+        dcId: document.dcId,
+      },
+    };
   });
 }
 

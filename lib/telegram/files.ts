@@ -82,6 +82,19 @@ export async function downloadFile(
       onProgress?.(received, f.size);
     }
 
+    // Do not report success if cancellation happened at the end of the stream.
+    if (signal?.aborted) {
+      throw new TgError("CANCELLED", "Cancelled.");
+    }
+
+    // A clean stream termination does not guarantee a complete download.
+    if (received !== f.size) {
+      throw new TgError(
+        "NETWORK",
+        `Incomplete download: expected ${f.size} bytes but received ${received}.`,
+      );
+    }
+
     if (sink) {
       await sink.close();
       return null;
@@ -153,18 +166,37 @@ export async function downloadThumb(f: FileEntry): Promise<Blob | null> {
 
 /** Permanently delete the Telegram messages backing these files. */
 export async function deleteMessages(files: FileEntry[]) {
-  const ids = files
-    .filter((f) => f.tg.chatId === "me" && !f.missing)
-    .map((f) => f.tg.messageId);
+  const ids = [
+    ...new Set(
+      files
+        .filter((f) => f.tg.chatId === "me" && !f.missing)
+        .map((f) => f.tg.messageId),
+    ),
+  ];
 
   if (!ids.length) return;
 
-  await withRetry(() =>
-    apiRequest<{ deleted: number }>("/telegram/files/delete", {
+  // Check which messages still exist before attempting deletion.
+  // This makes a user retry safe after an ambiguous network failure.
+  const verification = await withRetry(() =>
+    apiRequest<{ missing: number[] }>("/telegram/files/verify", {
       method: "POST",
       body: JSON.stringify({ messageIds: ids }),
     }),
   );
+
+  const missingIds = new Set(verification.missing);
+  const remainingIds = ids.filter((id) => !missingIds.has(id));
+
+  // Everything is already deleted.
+  if (!remainingIds.length) return;
+
+  // Destructive requests must not be automatically retried.
+  // If the response is lost, the next user attempt verifies state again.
+  await apiRequest<{ deleted: number }>("/telegram/files/delete", {
+    method: "POST",
+    body: JSON.stringify({ messageIds: remainingIds }),
+  });
 }
 
 /** Return the ids of files whose Telegram message is gone or no longer holds a document. */
