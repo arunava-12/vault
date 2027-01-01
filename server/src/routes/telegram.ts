@@ -45,7 +45,9 @@ const telegramFileIdSchema = z
   .string()
   .regex(/^[1-9]\d{0,18}$/)
   .refine(
-    (value) => BigInt(value) <= BigInt("9223372036854775807"),
+    (value) =>
+      /^[1-9]\d{0,18}$/.test(value) &&
+      BigInt(value) <= BigInt("9223372036854775807"),
     "Invalid Telegram file ID",
   );
 
