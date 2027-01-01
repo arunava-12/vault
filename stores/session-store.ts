@@ -71,19 +71,27 @@ const VAULT_KEY = "telegram";
 const REMEMBER_KEY = "remember";
 const REMEMBER_MS = 7 * 24 * 60 * 60 * 1000;
 
-const readVault = async () =>
-  (await db.vault.get(VAULT_KEY))?.value as VaultRecord | undefined;
+const readVault = async (database = db) =>
+  (await database.vault.get(VAULT_KEY))?.value as
+    | VaultRecord
+    | undefined;
 
-const writeVault = (value: VaultRecord) =>
-  db.vault.put({ key: VAULT_KEY, value });
+const writeVault = (
+  value: VaultRecord,
+  database = db,
+) => database.vault.put({ key: VAULT_KEY, value });
 
-const remember = (key: CryptoKey) =>
-  db.vault.put({
+const remember = (
+  key: CryptoKey,
+  database = db,
+) =>
+  database.vault.put({
     key: REMEMBER_KEY,
     value: { key, expiresAt: Date.now() + REMEMBER_MS },
   });
 
-const forgetKey = () => db.vault.delete(REMEMBER_KEY);
+const forgetKey = (database = db) =>
+  database.vault.delete(REMEMBER_KEY);
 
 let initOnce: Promise<void> | undefined;
 let sessionGeneration = 0;
@@ -333,14 +341,19 @@ export const useSession = create<SessionStore>((set, get) => {
     },
 
     async lock() {
-      sessionGeneration++;
+      const generation = ++sessionGeneration;
+      const database = db;
       initOnce = undefined;
 
-      await forgetKey();
+      await forgetKey(database);
+
+      if (generation !== sessionGeneration) return;
 
       setFileKey(null);
 
-      const record = await readVault();
+      const record = await readVault(database);
+
+      if (generation !== sessionGeneration) return;
 
       set({
         vault: record ? "locked" : "none",
@@ -497,7 +510,8 @@ export const useSession = create<SessionStore>((set, get) => {
     },
 
     async forget(revoke) {
-      sessionGeneration++;
+      const generation = ++sessionGeneration;
+      const database = db;
       initOnce = undefined;
 
       if (revoke) {
@@ -508,15 +522,21 @@ export const useSession = create<SessionStore>((set, get) => {
           },
         );
 
+        if (generation !== sessionGeneration) return;
+
         if (!result.disconnected) {
           throw new Error("Unable to disconnect Telegram.");
         }
       }
 
-      await db.vault.bulkDelete([
+      if (generation !== sessionGeneration) return;
+
+      await database.vault.bulkDelete([
         VAULT_KEY,
         REMEMBER_KEY,
       ]);
+
+      if (generation !== sessionGeneration) return;
 
       setFileKey(null);
 
