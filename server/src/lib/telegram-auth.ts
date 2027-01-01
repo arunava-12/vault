@@ -11,6 +11,7 @@ import {
 import { PassThrough } from "node:stream";
 import { once } from "node:events";
 import { prisma } from "../plugins/prisma";
+import { assertOwnedTelegramMessages } from "./telegram-ownership";
 
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 1000;
@@ -628,31 +629,7 @@ export async function deleteTelegramMessages(
   if (ids.length === 0) return;
 
   // Verify ownership before performing any destructive Telegram operation.
-  const ownedUploads = await prisma.telegramUpload.findMany({
-    where: {
-      userId,
-      status: "COMPLETED",
-      telegramMessageId: {
-        in: ids.map((id) => BigInt(id)),
-      },
-    },
-    select: {
-      telegramMessageId: true,
-    },
-  });
-
-  const ownedIds = new Set(
-    ownedUploads
-      .map((upload) => upload.telegramMessageId)
-      .filter((id): id is bigint => id !== null)
-      .map((id) => id.toString()),
-  );
-
-  const unauthorizedIds = ids.filter((id) => !ownedIds.has(id.toString()));
-
-  if (unauthorizedIds.length > 0) {
-    throw new Error("One or more Telegram messages are not owned by this user");
-  }
+  await assertOwnedTelegramMessages(userId, ids);
 
   // Only delete after the entire batch has passed ownership verification.
   for (let i = 0; i < ids.length; i += 100) {
@@ -676,6 +653,8 @@ export async function findMissingTelegramMessages(
   userId: string,
   messageIds: number[],
 ): Promise<number[]> {
+  await assertOwnedTelegramMessages(userId, messageIds);
+
   const missing: number[] = [];
 
   for (let i = 0; i < messageIds.length; i += 100) {
@@ -994,6 +973,7 @@ export async function downloadTelegramThumbnail(
   userId: string,
   messageId: number,
 ): Promise<Buffer | null> {
+  await assertOwnedTelegramMessages(userId, [messageId]);
   return runTelegramOperation(userId, async (client) => {
     const messages = await client.getMessages("me", { ids: [messageId] });
     const message = messages[0];

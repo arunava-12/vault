@@ -3,6 +3,10 @@ import rateLimit from "@fastify/rate-limit";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import {
+  assertOwnedTelegramMessages,
+  TelegramResourceOwnershipError,
+} from "../lib/telegram-ownership";
+import {
   startTelegramLogin,
   verifyTelegramCode,
   verifyTelegramPassword,
@@ -576,6 +580,25 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
         });
       }
 
+      try {
+        await assertOwnedTelegramMessages(request.user!.id, [messageId]);
+      } catch (error) {
+        if (error instanceof TelegramResourceOwnershipError) {
+          return reply.code(403).send({
+            error: "You do not have access to this Telegram file",
+          });
+        }
+
+        request.log.error(
+          { err: error },
+          "Failed to verify Telegram download ownership",
+        );
+
+        return reply.code(500).send({
+          error: "Unable to verify Telegram file ownership",
+        });
+      }
+
       const controller = new AbortController();
       const stream = streamTelegramFile(
         request.user!.id,
@@ -638,6 +661,12 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
           .header("X-Content-Type-Options", "nosniff")
           .send(bytes);
       } catch (error) {
+        if (error instanceof TelegramResourceOwnershipError) {
+          return reply.code(403).send({
+            error: "You do not have access to this Telegram file",
+          });
+        }
+
         request.log.error(
           { err: error },
           "Failed to download Telegram thumbnail",
@@ -689,6 +718,12 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
           deleted: messageIds.length,
         });
       } catch (error) {
+        if (error instanceof TelegramResourceOwnershipError) {
+          return reply.code(403).send({
+            error: "You do not have access to one or more Telegram files",
+          });
+        }
+
         request.log.error({ err: error }, "Failed to delete Telegram files");
 
         return reply.code(502).send({
@@ -739,6 +774,12 @@ export const telegramRoutes: FastifyPluginAsync = async (app) => {
 
         return reply.code(200).send({ missing });
       } catch (error) {
+        if (error instanceof TelegramResourceOwnershipError) {
+          return reply.code(403).send({
+            error: "You do not have access to one or more Telegram files",
+          });
+        }
+
         request.log.error({ err: error }, "Failed to verify Telegram files");
         return reply.code(502).send({
           error: "Unable to verify Telegram files",
