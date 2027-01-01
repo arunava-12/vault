@@ -63,7 +63,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   if (vault !== "unlocked") {
     return (
-      <div key={authUser.id}>
+      <div key={authUser.id} className="flex h-full min-h-0 flex-col">
         <AccountActions />
         {vault === "locked" ? <UnlockScreen /> : <Landing />}
       </div>
