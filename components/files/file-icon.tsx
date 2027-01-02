@@ -10,7 +10,7 @@ const ICON: Record<FileKind, [LucideIcon, string]> = {
   pdf: [FileText, "text-red-500"],
   text: [FileText, "text-sky-500"],
   archive: [FileArchive, "text-yellow-600"],
-  document: [FileSpreadsheet, "text-emerald-500"],
+  document: [FileSpreadsheet, "text-muted-foreground"],
   other: [File, "text-muted-foreground"],
 };
 

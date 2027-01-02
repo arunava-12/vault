@@ -18,7 +18,7 @@ export function SelectionBar({ scope, actions, entries }: { scope: Scope; action
     <AnimatePresence initial={false}>
       {selection.length >= 2 && (
         <motion.div key="selection" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={spring} className="overflow-hidden">
-          <div className="flex items-center gap-1 border-b bg-accent/40 px-4 py-1.5 text-sm md:px-6" role="toolbar" aria-label="Selection actions">
+          <div className="flex items-center gap-1 border-b bg-accent/40 px-0 py-2 text-sm" role="toolbar" aria-label="Selection actions">
             <Button variant="ghost" size="icon" className="size-7" onClick={clear} aria-label="Clear selection">
               <X />
             </Button>

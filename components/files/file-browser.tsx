@@ -20,6 +20,7 @@ import { useItemActions } from "./use-item-actions";
 import { AnimatedItems, GridItem, ListRow, DND_TYPE, type Entry } from "./item-views";
 import { SelectionBar } from "./selection-bar";
 import { PreviewPanel } from "./preview-panel";
+import { DashboardOverview, RecentActivity } from "./dashboard-overview";
 
 const EMPTY: Record<Scope, { icon: typeof FolderOpen; title: string; text: string }> = {
   folder: { icon: FolderOpen, title: "This folder is empty", text: "Drop files here or use Upload. Files go straight from your browser to your Telegram Saved Messages." },
@@ -180,10 +181,42 @@ export function FileBrowser({ scope, folderId = null }: { scope: Scope; folderId
   return (
     <div className="flex min-h-0 flex-1">
       <div className="relative flex min-w-0 flex-1 flex-col" {...dropHandlers}>
-        <Toolbar scope={scope} crumbs={data?.crumbs ?? []} folderId={folderId} onUpload={upload} />
-        <SelectionBar scope={scope} actions={actions} entries={entries} />
-
-        <div className="min-h-0 flex-1 overflow-auto px-5 py-5 md:px-7 md:py-6" onClick={() => clearSelection()}>
+        {scope === "folder" && folderId === null && !search && kind === "all" ? (
+          <>
+            <Toolbar section="header" scope={scope} crumbs={data?.crumbs ?? []} folderId={folderId} onUpload={upload} />
+            <div className="min-h-0 flex-1 overflow-auto px-5 py-4 md:px-7 md:py-5" onClick={() => clearSelection()}>
+              {data && <DashboardOverview />}
+              <Toolbar section="controls" scope={scope} crumbs={data?.crumbs ?? []} folderId={folderId} onUpload={upload} />
+              <SelectionBar scope={scope} actions={actions} entries={entries} />
+              {/*
+                Existing file listing follows below.
+              */}
+              {entries.length === 0 ? (
+                <motion.div className="mx-auto flex min-h-[180px] max-w-sm flex-col items-center justify-center gap-3 text-center">
+                  <FolderOpen className="size-7 text-muted-foreground" />
+                  <p className="font-medium">This folder is empty</p>
+                  <p className="text-sm text-muted-foreground">Drop files here or use Upload.</p>
+                </motion.div>
+              ) : view === "grid" ? (
+                <div role="grid" aria-multiselectable className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(165px,1fr))] gap-4">
+                  <AnimatedItems key={`${scope}:${folderId}:grid`} entries={entries} render={(e, i) => <GridItem {...itemProps(e, i)} />} />
+                </div>
+              ) : (
+                <div role="table" className="mt-4">
+                  <div role="row" className="sticky top-0 z-10 hidden h-8 grid-cols-[minmax(0,1fr)_110px_90px_110px_32px] items-center gap-3 border-b bg-background px-3 text-xs font-medium text-muted-foreground md:grid">
+                    <span>Name</span><span>Modified</span><span>Size</span><span>Type</span><span />
+                  </div>
+                  <AnimatedItems key={`${scope}:${folderId}:list`} entries={entries} render={(e, i) => <ListRow {...itemProps(e, i)} />} />
+                </div>
+              )}
+              <RecentActivity />
+            </div>
+          </>
+        ) : (
+          <>
+            <Toolbar scope={scope} crumbs={data?.crumbs ?? []} folderId={folderId} onUpload={upload} />
+            <SelectionBar scope={scope} actions={actions} entries={entries} />
+            <div className="min-h-0 flex-1 overflow-auto px-5 py-5 md:px-7 md:py-6" onClick={() => clearSelection()}>
           {!data ? (
             <div className="flex h-40 items-center justify-center text-muted-foreground"><Loader2 className="size-5 animate-spin" /></div>
           ) : entries.length === 0 ? (
@@ -192,7 +225,7 @@ export function FileBrowser({ scope, folderId = null }: { scope: Scope; folderId
               initial="hidden"
               animate="show"
               variants={{ show: { transition: { staggerChildren: 0.06 } } }}
-              className="mx-auto flex h-full max-w-sm flex-col items-center justify-center gap-3 text-center"
+              className="mx-auto flex min-h-[260px] max-w-sm flex-col items-center justify-center gap-3 text-center"
             >
               <motion.div variants={fadeUp} className="grid size-16 place-items-center rounded-2xl border bg-card shadow-card">
                 {search || kind !== "all" ? <Search className="size-7 text-muted-foreground" /> : <empty.icon className="size-7 animate-float text-muted-foreground" strokeWidth={1.5} />}
@@ -221,18 +254,20 @@ export function FileBrowser({ scope, folderId = null }: { scope: Scope; folderId
               )}
             </motion.div>
           ) : view === "grid" ? (
-            <div role="grid" aria-multiselectable className="grid grid-cols-[repeat(auto-fill,minmax(165px,1fr))] gap-4">
+            <div role="grid" aria-multiselectable className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(165px,1fr))] gap-4">
               <AnimatedItems key={`${scope}:${folderId}:grid`} entries={entries} render={(e, i) => <GridItem {...itemProps(e, i)} />} />
             </div>
           ) : (
-            <div role="table">
+            <div role="table" className="mt-4">
               <div role="row" className="sticky -top-4 z-10 hidden h-8 grid-cols-[minmax(0,1fr)_110px_90px_110px_32px] items-center gap-3 border-b bg-background px-3 text-xs font-medium text-muted-foreground md:grid">
                 <span>Name</span><span>Modified</span><span>Size</span><span>Type</span><span />
               </div>
               <AnimatedItems key={`${scope}:${folderId}:list`} entries={entries} render={(e, i) => <ListRow {...itemProps(e, i)} />} />
             </div>
           )}
-        </div>
+            </div>
+          </>
+        )}
 
         <AnimatePresence>
           {dragOver && (

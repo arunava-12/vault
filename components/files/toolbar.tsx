@@ -39,9 +39,10 @@ async function trashRoots(): Promise<ItemRef[]> {
   ];
 }
 
-export function Toolbar({ scope, crumbs, folderId, onUpload }: {
+export function Toolbar({ scope, crumbs, folderId, onUpload, section = "all" }: {
   scope: Scope; crumbs: FolderEntry[]; folderId: string | null;
   onUpload: (files: { file: File; relDir?: string[] }[]) => void;
+  section?: "all" | "header" | "controls";
 }) {
   const { view, setView, sort, setSort, search, setSearch, kind, setKind, open } = useUi();
   const connected = useSession((s) => s.tg === "connected");
@@ -55,7 +56,8 @@ export function Toolbar({ scope, crumbs, folderId, onUpload }: {
   };
 
   return (
-    <div className="flex flex-col gap-3 border-b bg-background/80 px-5 py-4 md:px-7">
+    <div className={`flex flex-col gap-3 border-b bg-background/80 ${section === "controls" ? "px-0 pb-4 pt-0" : "px-5 py-4 md:px-7"}`}>
+      {(section === "all" || section === "header") && (
       <div className="flex min-h-10 flex-wrap items-center gap-3">
         <nav aria-label="Breadcrumb" className="mr-auto flex min-w-0 items-center gap-1.5 text-base">
           {scope === "folder" && !search ? (
@@ -146,6 +148,8 @@ export function Toolbar({ scope, crumbs, folderId, onUpload }: {
         )}
       </div>
 
+      )}
+      {(section === "all" || section === "controls") && (
       <div className="flex items-center gap-2">
         <div className="group/search relative max-w-md flex-1">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -216,6 +220,7 @@ export function Toolbar({ scope, crumbs, folderId, onUpload }: {
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 }
